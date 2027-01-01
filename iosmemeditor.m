@@ -394,7 +394,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     [self.toggleBtn setTitle:@"💘" forState:UIControlStateNormal]; self.toggleBtn.titleLabel.font = [UIFont systemFontOfSize:26];
 
     self.badgeLabel = [self lbl:@"" f:CGRectMake(5, 36, 44, 16) c:UIColor.systemYellowColor sz:10 b:YES];
-    self.badgeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8]; self.badgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.badgeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8]; self.badgeLabel.textAlignment = NSTextAlignmentCenter; self.badgeLabel.adjustsFontSizeToFitWidth = YES;
     self.badgeLabel.layer.cornerRadius = 6; self.badgeLabel.clipsToBounds = YES; self.badgeLabel.hidden = YES;
     [self.toggleBtn addSubview:self.badgeLabel];
 
@@ -425,10 +425,11 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     self.speedBarView = [[UIView alloc] initWithFrame:CGRectMake(MAX(15, MIN(x, hv.bounds.size.width - w - 15)), MAX(45, MIN(self.toggleBtn.frame.origin.y, hv.bounds.size.height - h - 25)), w, h)];
     self.speedBarView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.92]; self.speedBarView.layer.cornerRadius = 25; self.speedBarView.layer.zPosition = 9999;
 
-    self.speedLabel = [self lbl:[NSString stringWithFormat:@"%.1fx", g_scale] f:CGRectMake(12, 10, 44, 30) c:UIColor.systemYellowColor sz:13 b:YES];
-    self.speedLabel.textAlignment = NSTextAlignmentCenter;
-    self.speedSlider = [[UISlider alloc] initWithFrame:CGRectMake(58, 10, 125, 30)];
-    self.speedSlider.minimumValue = 0; self.speedSlider.maximumValue = 5; self.speedSlider.value = (float)g_scale;
+    self.speedLabel = [self lbl:[NSString stringWithFormat:@"%.1fx", g_scale] f:CGRectMake(10, 10, 48, 30) c:UIColor.systemYellowColor sz:13 b:YES];
+    self.speedLabel.textAlignment = NSTextAlignmentCenter; self.speedLabel.adjustsFontSizeToFitWidth = YES;
+    self.speedSlider = [[UISlider alloc] initWithFrame:CGRectMake(60, 10, 123, 30)];
+    self.speedSlider.minimumValue = 0; self.speedSlider.maximumValue = 1;
+    self.speedSlider.value = (g_scale <= 5.0) ? (float)(g_scale / 10.0) : (float)(0.5 + MIN(g_scale - 5.0, 15.0) / 30.0);
     self.speedSlider.minimumTrackTintColor = UIColor.systemTealColor;
     [self.speedSlider addTarget:self action:@selector(onSlide:) forControlEvents:UIControlEventValueChanged];
 
@@ -444,8 +445,11 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     self.badgeLabel.hidden = (fabs(s - 1.0) < 0.05);
     self.badgeLabel.textColor = (s == 0.0) ? UIColor.systemRedColor : UIColor.systemYellowColor;
 }
-- (void)onSlide:(UISlider *)s { [self setScale:round(s.value * 10.0) / 10.0]; }
-- (void)resetSpeed { self.speedSlider.value = 1.0; [self setScale:1.0]; }
+- (void)onSlide:(UISlider *)s {
+    double v = s.value;
+    [self setScale:(v <= 0.5) ? round(v * 100.0) / 10.0 : 5.0 + round((v - 0.5) * 60.0) / 2.0];
+}
+- (void)resetSpeed { self.speedSlider.value = 0.1f; [self setScale:1.0]; }
 
 #pragma mark - 主面板與統一子面板
 
