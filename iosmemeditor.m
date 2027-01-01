@@ -196,7 +196,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     self.speedLabel.textAlignment = NSTextAlignmentCenter;
     self.speedSlider = [[UISlider alloc] initWithFrame:CGRectMake(58, 10, 125, 30)];
     self.speedSlider.minimumValue = 0; self.speedSlider.maximumValue = 5; self.speedSlider.value = (float)g_scale;
-    self.speedSlider.minimumTrackTintColor = UIColor.systemCyanColor;
+    self.speedSlider.minimumTrackTintColor = UIColor.systemTealColor;
     [self.speedSlider addTarget:self action:@selector(onSlide:) forControlEvents:UIControlEventValueChanged];
 
     UIButton *cls = [self btn:@"✕" f:CGRectMake(224, 10, 28, 30) bg:UIColor.clearColor act:@selector(toggleSpeedBar)];
@@ -327,15 +327,24 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 
 - (void)loadBookmark:(NSDictionary *)bm {
     NSArray<NSArray *> *pats = bm[@"pats"]; if (!pats.count) return;
-    int gc = (int)MIN(pats.count, 10), pc[10] = {0}; int32_t po[10][8], pv[10][8];
-    for (int g = 0; g < gc; g++) { pc[g] = (int)MIN(pats[g].count, 8); for (int i = 0; i < pc[g]; i++) { po[g][i] = [pats[g][i][@"o"] intValue]; pv[g][i] = [pats[g][i][@"v"] intValue]; } }
+    struct { int pc[10]; int32_t po[10][8], pv[10][8]; } d = {0};
+    int gc = (int)MIN(pats.count, 10);
+    for (int g = 0; g < gc; g++) {
+        d.pc[g] = (int)MIN(pats[g].count, 8);
+        for (int i = 0; i < d.pc[g]; i++) {
+            d.po[g][i] = [pats[g][i][@"o"] intValue];
+            d.pv[g][i] = [pats[g][i][@"v"] intValue];
+        }
+    }
     self.infoLabel.text = [NSString stringWithFormat:@"正在定位「%@」...", bm[@"name"]];
     NSMutableArray *found = [NSMutableArray array];
     [self scanRW:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
         if (len <= 36) return NO;
         for (vm_size_t off = 16; off + 20 <= len; off += 4) {
             for (int g = 0; g < gc; g++) {
-                BOOL ok = YES; for (int i = 0; i < pc[g]; i++) if (*(int32_t *)(buf + off + po[g][i]) != pv[g][i]) { ok = NO; break; }
+                BOOL ok = YES;
+                for (int i = 0; i < d.pc[g]; i++)
+                    if (*(int32_t *)(buf + off + d.po[g][i]) != d.pv[g][i]) { ok = NO; break; }
                 if (ok) { [found addObject:@(base + off)]; break; }
             }
             if (found.count >= 50) return YES;
@@ -378,7 +387,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     int32_t v = 0; rd32(n.unsignedLongLongValue, &v);
     c.textLabel.text = [NSString stringWithFormat:@"0x%llX", n.unsignedLongLongValue];
     c.detailTextLabel.text = f ? [NSString stringWithFormat:@"❄️ %d", v] : [NSString stringWithFormat:@"%d", v];
-    c.detailTextLabel.textColor = f ? UIColor.systemCyanColor : UIColor.systemYellowColor;
+    c.detailTextLabel.textColor = f ? UIColor.systemTealColor : UIColor.systemYellowColor;
     return c;
 }
 
