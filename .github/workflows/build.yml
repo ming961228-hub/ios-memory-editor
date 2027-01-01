@@ -15,7 +15,7 @@ jobs:
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -miphoneos-version-min=14.0 \
-            -framework UIKit -framework Foundation \
+            -framework UIKit -framework Foundation -framework CoreGraphics \
             iosmemeditor.m -o iosmemeditor.dylib
           codesign -f -s - iosmemeditor.dylib
 
