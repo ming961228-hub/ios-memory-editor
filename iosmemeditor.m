@@ -229,7 +229,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
             static int tick = 0;
             if (++tick >= 10) { tick = 0; dispatch_async(dispatch_get_main_queue(), ^{ if (s.panelView && !s->_busy) [s refreshVisible]; }); }
             NSDictionary *snap; @synchronized(s.frozenMap) { if (!s.frozenMap.count) return; snap = [s.frozenMap copy]; }
-            NSMutableArray<NSNumber *> *dead = nil;
+            __block NSMutableArray<NSNumber *> *dead = nil;
             [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSDictionary *d, BOOL *stop) {
                 if (wrRaw(k.unsignedLongLongValue, [d[@"t"] intValue], [d[@"v"] unsignedLongLongValue])) {
                     [fails removeObjectForKey:k];
