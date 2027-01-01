@@ -1,0 +1,26 @@
+name: Build iOS Dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile Dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -miphoneos-version-min=14.0 \
+            -framework UIKit -framework Foundation \
+            iosmemeditor.m -o iosmemeditor.dylib
+          codesign -f -s - iosmemeditor.dylib
+
+      - name: Upload Dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: iosmemeditor-dylib
+          path: iosmemeditor.dylib
