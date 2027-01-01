@@ -7,19 +7,54 @@
 #import <time.h>
 #import <dlfcn.h>
 #import <pthread.h>
+#import <math.h>
+#import <stdio.h>
+#import <unistd.h>
 
-#pragma mark - 底層工具與時間倍率核心
+#pragma mark - 數值核心與時間倍率 Hook
 
-static inline BOOL rd32(vm_address_t a, int32_t *v) {
-    vm_size_t out = 0; return vm_read_overwrite(mach_task_self(), a, 4, (vm_address_t)v, &out) == KERN_SUCCESS;
+typedef struct { vm_address_t base; uint32_t cnt; uint64_t foff; uint8_t *mask; } FReg;
+static const size_t FZ_CHUNK = 1024 * 1024;
+static NSString *tName(int t) { return t == 1 ? @"Int64" : t == 2 ? @"Float" : @"Int32"; }
+static inline size_t vSize(int t) { return t == 1 ? 8 : 4; }
+
+static inline BOOL rdRaw(vm_address_t a, int t, uint64_t *out) {
+    *out = 0; vm_size_t sz = 0;
+    return vm_read_overwrite(mach_task_self(), a, vSize(t), (vm_address_t)out, &sz) == KERN_SUCCESS;
 }
-static inline void wr32(vm_address_t a, int32_t v) {
-    vm_write(mach_task_self(), a, (vm_offset_t)&v, 4);
+static inline void wrRaw(vm_address_t a, int t, uint64_t v) {
+    vm_write(mach_task_self(), a, (vm_offset_t)&v, (mach_msg_type_number_t)vSize(t));
+}
+static inline uint64_t parseRaw(NSString *s, int t) {
+    if (t == 1) return (uint64_t)s.longLongValue;
+    if (t == 2) { float f = s.floatValue; uint32_t u = 0; memcpy(&u, &f, 4); return u; }
+    return (uint32_t)(int32_t)s.longLongValue;
+}
+static inline NSString *fmtRaw(uint64_t r, int t) {
+    if (t == 1) return [NSString stringWithFormat:@"%lld", (int64_t)r];
+    if (t == 2) { float f = 0; uint32_t u = (uint32_t)r; memcpy(&f, &u, 4); return [NSString stringWithFormat:@"%.2f", f]; }
+    return [NSString stringWithFormat:@"%d", (int32_t)r];
+}
+static inline BOOL cmpRaw(uint64_t cur, uint64_t old, uint64_t tgt, int t, int m) {
+    if (t == 2) {
+        float c, o, g; uint32_t uc = (uint32_t)cur, uo = (uint32_t)old, ug = (uint32_t)tgt;
+        memcpy(&c, &uc, 4); memcpy(&o, &uo, 4); memcpy(&g, &ug, 4);
+        if (isnan(c) || isinf(c)) return NO;
+        return m == 0 ? fabsf(c - g) < 0.01f : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
+    }
+    if (t == 1) {
+        int64_t c = (int64_t)cur, o = (int64_t)old, g = (int64_t)tgt;
+        return m == 0 ? c == g : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
+    }
+    int32_t c = (int32_t)cur, o = (int32_t)old, g = (int32_t)tgt;
+    return m == 0 ? c == g : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
 }
 
 static double g_scale = 1.0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int (*orig_gtod)(struct timeval *, void *), (*orig_clk)(clockid_t, struct timespec *);
+static uint64_t (*orig_mat)(void);
+static double (*orig_camt)(void);
 
 static double scaleTime(double now, bool *init, double *last, double *virt) {
     pthread_mutex_lock(&g_lock);
@@ -27,21 +62,29 @@ static double scaleTime(double now, bool *init, double *last, double *virt) {
     else { double d = now - *last; *last = now; if (d > 0) *virt += d * g_scale; }
     double r = *virt; pthread_mutex_unlock(&g_lock); return r;
 }
-
 static int hook_gtod(struct timeval *tv, void *tz) {
     static bool i; static double l, v; int r = orig_gtod(tv, tz);
     if (!r && tv) { double t = scaleTime(tv->tv_sec + tv->tv_usec / 1e6, &i, &l, &v); tv->tv_sec = (time_t)t; tv->tv_usec = (suseconds_t)((t - tv->tv_sec) * 1e6); }
     return r;
 }
-
 static int hook_clk(clockid_t id, struct timespec *tp) {
     static bool i; static double l, v; int r = orig_clk(id, tp);
     if (!r && tp && id == CLOCK_MONOTONIC) { double t = scaleTime(tp->tv_sec + tp->tv_nsec / 1e9, &i, &l, &v); tp->tv_sec = (time_t)t; tp->tv_nsec = (long)((t - tp->tv_sec) * 1e9); }
     return r;
 }
+static uint64_t hook_mat(void) {
+    static bool i; static uint64_t l, v; static double f; uint64_t now = orig_mat();
+    pthread_mutex_lock(&g_lock);
+    if (!i) { l = v = now; i = true; }
+    else if (now > l) { f += (double)(now - l) * g_scale; uint64_t inc = (uint64_t)f; v += inc; f -= (double)inc; l = now; }
+    uint64_t r = v; pthread_mutex_unlock(&g_lock); return r;
+}
+static double hook_camt(void) { static bool i; static double l, v; return scaleTime(orig_camt(), &i, &l, &v); }
 
 static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
-    const struct mach_header_64 *h = (void *)hdr;
+    Dl_info di;
+    if (dladdr(hdr, &di) && di.dli_fname && (!strncmp(di.dli_fname, "/System/", 8) || !strncmp(di.dli_fname, "/usr/lib/", 9))) return;
+    const struct mach_header_64 *h = (const struct mach_header_64 *)hdr;
     struct segment_command_64 *le = NULL; struct symtab_command *st = NULL; struct dysymtab_command *dst = NULL;
     uintptr_t cur = (uintptr_t)h + sizeof(*h);
     for (uint32_t i = 0; i < h->ncmds; i++, cur += ((struct load_command *)cur)->cmdsize) {
@@ -69,39 +112,53 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
             for (size_t k = 0; k < sects[j].size / sizeof(void *); k++) {
                 uint32_t idx = idxs[k];
                 if (idx == INDIRECT_SYMBOL_ABS || idx == INDIRECT_SYMBOL_LOCAL || idx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
-                char *n = strs + syms[idx].n_un.n_strx;
-                void *rep = (*n && !strcmp(n + 1, "gettimeofday")) ? (void *)hook_gtod : (*n && !strcmp(n + 1, "clock_gettime")) ? (void *)hook_clk : NULL;
-                if (rep) { vm_protect(mach_task_self(), (vm_address_t)&ptrs[k], sizeof(void *), false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY); ptrs[k] = rep; }
+                char *n = strs + syms[idx].n_un.n_strx; void *rep = NULL;
+                if (*n) {
+                    const char *s = n + 1;
+                    if (orig_gtod && !strcmp(s, "gettimeofday")) rep = (void *)hook_gtod;
+                    else if (orig_clk && !strcmp(s, "clock_gettime")) rep = (void *)hook_clk;
+                    else if (orig_mat && !strcmp(s, "mach_absolute_time")) rep = (void *)hook_mat;
+                    else if (orig_camt && !strcmp(s, "CACurrentMediaTime")) rep = (void *)hook_camt;
+                }
+                if (rep && vm_protect(mach_task_self(), (vm_address_t)&ptrs[k], sizeof(void *), false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) ptrs[k] = rep;
             }
         }
     }
 }
 
-#pragma mark - 懸浮面板、書籤與凍結核心
+#pragma mark - 主核心介面
 
 @interface RuntimeStateInspector : NSObject <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) UIButton *toggleBtn;
-@property (nonatomic, strong) UILabel *badgeLabel, *speedLabel, *infoLabel;
-@property (nonatomic, strong) UIView *panelView, *speedBarView;
+@property (nonatomic, strong) UIButton *toggleBtn, *typeBtn, *subActBtn;
+@property (nonatomic, strong) UILabel *badgeLabel, *speedLabel, *infoLabel, *subTitle, *subInfo;
+@property (nonatomic, strong) UIView *panelView, *speedBarView, *subView;
 @property (nonatomic, strong) UISlider *speedSlider;
 @property (nonatomic, strong) UITextField *valueField;
-@property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) NSMutableArray<NSNumber *> *results;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *frozenMap;
+@property (nonatomic, strong) UITableView *tableView, *subTV;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *results, *lastVals;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSDictionary *> *frozenMap;
+@property (nonatomic, strong) NSArray<NSNumber *> *frozenKeys;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *bmAddrs;
 @property (nonatomic, strong) dispatch_source_t freezeTimer;
 @end
 
-@implementation RuntimeStateInspector
+@implementation RuntimeStateInspector {
+    FReg *_fregs; int _fregCnt, _valType, _fzType, _subMode, _nearType;
+    vm_address_t _nearBase; BOOL _busy;
+}
 
 + (instancetype)shared {
     static RuntimeStateInspector *s; static dispatch_once_t t;
     dispatch_once(&t, ^{
-        s = [self new]; s.results = [NSMutableArray array]; s.frozenMap = [NSMutableDictionary dictionary];
+        s = [self new]; s.results = [NSMutableArray array]; s.lastVals = [NSMutableArray array];
+        s.frozenMap = [NSMutableDictionary dictionary]; s.frozenKeys = @[]; s.bmAddrs = [NSMutableDictionary dictionary];
         s.freezeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
         dispatch_source_set_timer(s.freezeTimer, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(s.freezeTimer, ^{
+            static int tick = 0;
+            if (++tick >= 10) { tick = 0; dispatch_async(dispatch_get_main_queue(), ^{ if (s.panelView && !s->_busy) [s refreshVisible]; }); }
             NSDictionary *snap; @synchronized(s.frozenMap) { if (!s.frozenMap.count) return; snap = [s.frozenMap copy]; }
-            [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSNumber *v, BOOL *stop) { wr32(k.unsignedLongLongValue, v.intValue); }];
+            [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSDictionary *d, BOOL *stop) { wrRaw(k.unsignedLongLongValue, [d[@"t"] intValue], [d[@"v"] unsignedLongLongValue]); }];
         });
         dispatch_resume(s.freezeTimer);
     });
@@ -109,6 +166,20 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 }
 
 - (NSString *)bmKey { return [@"QA_BM_" stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @"App"]; }
+- (NSArray *)bmList { return [NSUserDefaults.standardUserDefaults arrayForKey:self.bmKey] ?: @[]; }
+- (NSString *)fzPath { return [NSTemporaryDirectory() stringByAppendingPathComponent:@"iosmem_fz.bin"]; }
+- (BOOL)isFrozen:(NSArray<NSNumber *> *)addrs { @synchronized(self.frozenMap) { for (NSNumber *n in addrs) if (self.frozenMap[n]) return YES; } return NO; }
+- (void)hideKB { [self.valueField resignFirstResponder]; }
+
+- (void)clearFuzzy {
+    for (int i = 0; i < _fregCnt; i++) free(_fregs[i].mask);
+    free(_fregs); _fregs = NULL; _fregCnt = 0; unlink(self.fzPath.UTF8String);
+}
+
+- (void)reloadUI {
+    @synchronized(self.frozenMap) { self.frozenKeys = [self.frozenMap.allKeys sortedArrayUsingSelector:@selector(compare:)]; }
+    [self.tableView reloadData]; [self.subTV reloadData];
+}
 
 - (UIWindow *)activeWin {
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
@@ -117,23 +188,35 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-- (UILabel *)lbl:(NSString *)t f:(CGRect)f c:(UIColor *)c sz:(CGFloat)sz bold:(BOOL)b {
+- (UIViewController *)topVC {
+    UIViewController *vc = self.activeWin.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+- (UILabel *)lbl:(NSString *)t f:(CGRect)f c:(UIColor *)c sz:(CGFloat)sz b:(BOOL)b {
     UILabel *l = [[UILabel alloc] initWithFrame:f]; l.text = t; l.textColor = c;
     l.font = b ? [UIFont boldSystemFontOfSize:sz] : [UIFont systemFontOfSize:sz]; return l;
 }
 
 - (UIButton *)btn:(NSString *)t f:(CGRect)f bg:(UIColor *)c act:(SEL)s {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = f; b.backgroundColor = c; b.layer.cornerRadius = 8; b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    b.frame = f; b.backgroundColor = c; b.layer.cornerRadius = 8; b.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
     [b setTitle:t forState:UIControlStateNormal]; [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside]; return b;
 }
 
+- (UITableView *)mkTV:(CGRect)f {
+    UITableView *t = [[UITableView alloc] initWithFrame:f style:UITableViewStylePlain];
+    t.backgroundColor = UIColor.clearColor; t.dataSource = self; t.delegate = self; return t;
+}
+
 - (void)showAlert:(NSString *)t msg:(NSString *)m setup:(void(^)(UIAlertController *a))blk {
+    UIViewController *vc = self.topVC; if (!vc) return;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
     if (blk) blk(a);
     [a addAction:[UIAlertAction actionWithTitle:@"關閉" style:UIAlertActionStyleCancel handler:nil]];
-    [self.activeWin.rootViewController presentViewController:a animated:YES completion:nil];
+    [vc presentViewController:a animated:YES completion:nil];
 }
 
 - (void)scanRW:(BOOL(^)(vm_address_t base, uint8_t *buf, vm_size_t len))blk done:(void(^)(void))done {
@@ -155,7 +238,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     });
 }
 
-#pragma mark - 💘 懸浮球與變速滑塊
+#pragma mark - 懸浮球與變速滑塊
 
 - (void)attachOverlay {
     UIWindow *win = self.activeWin; if (!win || self.toggleBtn) return;
@@ -166,23 +249,24 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     self.toggleBtn.layer.borderWidth = 1.5; self.toggleBtn.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
     [self.toggleBtn setTitle:@"💘" forState:UIControlStateNormal]; self.toggleBtn.titleLabel.font = [UIFont systemFontOfSize:26];
 
-    self.badgeLabel = [self lbl:@"" f:CGRectMake(5, 36, 44, 16) c:UIColor.systemYellowColor sz:10 bold:YES];
+    self.badgeLabel = [self lbl:@"" f:CGRectMake(5, 36, 44, 16) c:UIColor.systemYellowColor sz:10 b:YES];
     self.badgeLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8]; self.badgeLabel.textAlignment = NSTextAlignmentCenter;
     self.badgeLabel.layer.cornerRadius = 6; self.badgeLabel.clipsToBounds = YES; self.badgeLabel.hidden = YES;
     [self.toggleBtn addSubview:self.badgeLabel];
 
     [self.toggleBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    [self.toggleBtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDrag:)]];
+    [self.toggleBtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBtn:)]];
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
     lp.minimumPressDuration = 0.4; [self.toggleBtn addGestureRecognizer:lp];
     [win addSubview:self.toggleBtn];
 }
 
-- (void)onDrag:(UIPanGestureRecognizer *)p {
+- (void)dragView:(UIView *)v pan:(UIPanGestureRecognizer *)p {
     CGPoint pt = [p translationInView:self.activeWin];
-    self.toggleBtn.center = CGPointMake(self.toggleBtn.center.x + pt.x, self.toggleBtn.center.y + pt.y);
-    [p setTranslation:CGPointZero inView:self.activeWin];
+    v.center = CGPointMake(v.center.x + pt.x, v.center.y + pt.y); [p setTranslation:CGPointZero inView:self.activeWin];
 }
+- (void)onDragBtn:(UIPanGestureRecognizer *)p { [self dragView:self.toggleBtn pan:p]; }
+- (void)onDragPanel:(UIPanGestureRecognizer *)p { [self dragView:self.panelView pan:p]; }
 - (void)onLongPress:(UILongPressGestureRecognizer *)lp { if (lp.state == UIGestureRecognizerStateBegan) [self toggleSpeedBar]; }
 
 - (void)toggleSpeedBar {
@@ -192,15 +276,15 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     self.speedBarView = [[UIView alloc] initWithFrame:CGRectMake(MAX(15, MIN(x, win.bounds.size.width - w - 15)), MAX(45, MIN(self.toggleBtn.frame.origin.y, win.bounds.size.height - h - 25)), w, h)];
     self.speedBarView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.92]; self.speedBarView.layer.cornerRadius = 25; self.speedBarView.layer.zPosition = 9999;
 
-    self.speedLabel = [self lbl:[NSString stringWithFormat:@"%.1fx", g_scale] f:CGRectMake(12, 10, 44, 30) c:UIColor.systemYellowColor sz:13 bold:YES];
+    self.speedLabel = [self lbl:[NSString stringWithFormat:@"%.1fx", g_scale] f:CGRectMake(12, 10, 44, 30) c:UIColor.systemYellowColor sz:13 b:YES];
     self.speedLabel.textAlignment = NSTextAlignmentCenter;
     self.speedSlider = [[UISlider alloc] initWithFrame:CGRectMake(58, 10, 125, 30)];
     self.speedSlider.minimumValue = 0; self.speedSlider.maximumValue = 5; self.speedSlider.value = (float)g_scale;
     self.speedSlider.minimumTrackTintColor = UIColor.systemTealColor;
     [self.speedSlider addTarget:self action:@selector(onSlide:) forControlEvents:UIControlEventValueChanged];
 
-    UIButton *cls = [self btn:@"✕" f:CGRectMake(224, 10, 28, 30) bg:UIColor.clearColor act:@selector(toggleSpeedBar)];
-    [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
+    UIButton *cls = [self btn:@"×" f:CGRectMake(224, 10, 28, 30) bg:UIColor.clearColor act:@selector(toggleSpeedBar)];
+    [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal]; cls.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     for (UIView *v in @[self.speedLabel, self.speedSlider, [self btn:@"1x" f:CGRectMake(188, 10, 32, 30) bg:[UIColor colorWithWhite:0.28 alpha:1] act:@selector(resetSpeed)], cls]) [self.speedBarView addSubview:v];
     [win addSubview:self.speedBarView];
 }
@@ -214,200 +298,422 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 - (void)onSlide:(UISlider *)s { [self setScale:round(s.value * 10.0) / 10.0]; }
 - (void)resetSpeed { self.speedSlider.value = 1.0; [self setScale:1.0]; }
 
-#pragma mark - 主面板、掃描與凍結
+#pragma mark - 主面板與統一子面板
 
 - (void)togglePanel {
-    if (self.panelView) { [self.panelView removeFromSuperview]; self.panelView = nil; return; }
-    UIWindow *win = self.activeWin; CGFloat w = MIN(win.bounds.size.width - 40, 350), h = 460, w3 = (w - 46) / 3;
+    if (self.panelView) { [self.panelView removeFromSuperview]; self.panelView = self.subView = nil; self.subTV = nil; _subMode = 0; return; }
+    UIWindow *win = self.activeWin;
+    CGFloat w = MIN(win.bounds.size.width - 24, 350), h = MIN(win.bounds.size.height - 40, 480);
+    CGFloat w3 = (w - 36) / 3, w5 = (w - 40) / 5;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, (win.bounds.size.height - h) / 2, w, h)];
     self.panelView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.95]; self.panelView.layer.cornerRadius = 14;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideKB)];
+    tap.cancelsTouchesInView = NO; [self.panelView addGestureRecognizer:tap];
 
-    UIButton *cls = [self btn:@"✕" f:CGRectMake(w - 50, 8, 40, 34) bg:UIColor.clearColor act:@selector(togglePanel)];
-    [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
+    UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 40)];
+    [hdr addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragPanel:)]];
+    self.typeBtn = [self btn:tName(_valType) f:CGRectMake(100, 7, 58, 26) bg:[UIColor colorWithWhite:0.26 alpha:1] act:@selector(cycleType)];
+    UIButton *cls = [self btn:@"×" f:CGRectMake(w - 42, 4, 34, 32) bg:UIColor.clearColor act:@selector(togglePanel)];
+    [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal]; cls.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    for (UIView *v in @[[self lbl:@"診斷工具" f:CGRectMake(14, 6, 82, 28) c:UIColor.whiteColor sz:15 b:YES], self.typeBtn, cls]) [hdr addSubview:v];
 
-    self.valueField = [[UITextField alloc] initWithFrame:CGRectMake(15, 48, w - 30, 36)];
+    self.valueField = [[UITextField alloc] initWithFrame:CGRectMake(12, 44, w - 24, 34)];
     self.valueField.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1]; self.valueField.textColor = UIColor.whiteColor;
-    self.valueField.layer.cornerRadius = 8; self.valueField.placeholder = @"輸入目標測試值 (例如 100)";
-    self.valueField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-    self.valueField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 36)]; self.valueField.leftViewMode = UITextFieldViewModeAlways;
+    self.valueField.layer.cornerRadius = 8; self.valueField.placeholder = @"輸入數值 (未知數值請用模糊)";
+    self.valueField.keyboardType = UIKeyboardTypeNumbersAndPunctuation; self.valueField.returnKeyType = UIReturnKeyDone;
+    self.valueField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 34)]; self.valueField.leftViewMode = UITextFieldViewModeAlways;
+    [self.valueField addTarget:self action:@selector(hideKB) forControlEvents:UIControlEventEditingDidEndOnExit];
 
-    self.infoLabel = [self lbl:[NSString stringWithFormat:@"目前符合：%lu 筆｜凍結中：%lu 筆", (unsigned long)self.results.count, (unsigned long)self.frozenMap.count] f:CGRectMake(15, 174, w - 30, 22) c:UIColor.lightGrayColor sz:12 bold:NO];
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectMake(10, 202, w - 20, h - 212) style:UITableViewStylePlain];
-    self.tableView.backgroundColor = UIColor.clearColor; self.tableView.dataSource = self; self.tableView.delegate = self;
+    NSString *st = _fregCnt ? [NSString stringWithFormat:@"模糊快照中 | 凍結 %lu 筆", (unsigned long)self.frozenMap.count]
+                            : [NSString stringWithFormat:@"符合 %lu 筆 | 凍結 %lu 筆", (unsigned long)self.results.count, (unsigned long)self.frozenMap.count];
+    self.infoLabel = [self lbl:st f:CGRectMake(12, 188, w - 24, 18) c:UIColor.lightGrayColor sz:12 b:NO];
+    self.tableView = [self mkTV:CGRectMake(8, 210, w - 16, h - 218)];
 
     for (UIView *v in @[
-        [self lbl:@"執行期診斷工具 (Int32)" f:CGRectMake(15, 10, 220, 30) c:UIColor.whiteColor sz:15 bold:YES],
-        cls, self.valueField, self.infoLabel, self.tableView,
-        [self btn:@"初始掃描" f:CGRectMake(15, 92, w3, 34) bg:UIColor.systemBlueColor act:@selector(runScan)],
-        [self btn:@"條件篩選" f:CGRectMake(23 + w3, 92, w3, 34) bg:UIColor.systemGreenColor act:@selector(runFilter)],
-        [self btn:@"特徵書籤" f:CGRectMake(31 + w3 * 2, 92, w3, 34) bg:UIColor.systemOrangeColor act:@selector(showBookmarks)],
-        [self btn:@"⚡ 全部套用" f:CGRectMake(15, 134, w3, 34) bg:UIColor.systemPurpleColor act:@selector(applyAll)],
-        [self btn:@"💾 存書籤" f:CGRectMake(23 + w3, 134, w3, 34) bg:UIColor.systemTealColor act:@selector(saveBookmark)],
-        [self btn:@"❄️ 凍結清單" f:CGRectMake(31 + w3 * 2, 134, w3, 34) bg:UIColor.systemIndigoColor act:@selector(showFrozenList)]
+        hdr, self.valueField, self.infoLabel, self.tableView,
+        [self btn:@"初始掃描" f:CGRectMake(12, 84, w3, 30) bg:UIColor.systemBlueColor act:@selector(runScan)],
+        [self btn:@"條件篩選" f:CGRectMake(18 + w3, 84, w3, 30) bg:UIColor.systemGreenColor act:@selector(runFilter)],
+        [self btn:@"特徵書籤" f:CGRectMake(24 + w3 * 2, 84, w3, 30) bg:UIColor.systemOrangeColor act:@selector(openBookmarks)],
+        [self btn:@"全部套用" f:CGRectMake(12, 120, w3, 30) bg:UIColor.systemPurpleColor act:@selector(applyAll)],
+        [self btn:@"存書籤" f:CGRectMake(18 + w3, 120, w3, 30) bg:UIColor.systemTealColor act:@selector(saveBookmark)],
+        [self btn:@"凍結清單" f:CGRectMake(24 + w3 * 2, 120, w3, 30) bg:UIColor.systemIndigoColor act:@selector(openFrozen)],
+        [self btn:@"模糊" f:CGRectMake(12, 156, w5, 28) bg:UIColor.systemPinkColor act:@selector(fuzzyStart)]
     ]) [self.panelView addSubview:v];
+
+    NSArray *ft = @[@"變大", @"變小", @"變動", @"未變"];
+    for (int i = 0; i < 4; i++) {
+        UIButton *fb = [self btn:ft[i] f:CGRectMake(12 + (i + 1) * (w5 + 4), 156, w5, 28) bg:[UIColor colorWithWhite:0.26 alpha:1] act:@selector(onFuzzyBtn:)];
+        fb.tag = i + 1; fb.titleLabel.font = [UIFont boldSystemFontOfSize:12]; [self.panelView addSubview:fb];
+    }
     [win addSubview:self.panelView];
 }
 
+- (void)cycleType {
+    if (_busy) return;
+    _valType = (_valType + 1) % 3; [self clearFuzzy];
+    [self.results removeAllObjects]; [self.lastVals removeAllObjects];
+    [self.typeBtn setTitle:tName(_valType) forState:UIControlStateNormal];
+    self.infoLabel.text = [NSString stringWithFormat:@"已切換為 %@", tName(_valType)];
+    [self reloadUI];
+}
+
+- (void)openSub:(int)mode title:(NSString *)title act:(NSString *)act info:(NSString *)info {
+    if (!self.panelView) return;
+    [self hideKB]; _subMode = mode;
+    if (!self.subView) {
+        CGFloat w = self.panelView.bounds.size.width, h = self.panelView.bounds.size.height;
+        self.subView = [[UIView alloc] initWithFrame:self.panelView.bounds];
+        self.subView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.98]; self.subView.layer.cornerRadius = 14; self.subView.clipsToBounds = YES;
+        UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 40)];
+        [hdr addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragPanel:)]];
+        self.subTitle = [self lbl:@"" f:CGRectMake(14, 6, 150, 28) c:UIColor.whiteColor sz:15 b:YES];
+        self.subActBtn = [self btn:@"" f:CGRectMake(w - 110, 7, 62, 26) bg:[UIColor colorWithWhite:0.26 alpha:1] act:@selector(onSubAct)];
+        UIButton *cls = [self btn:@"×" f:CGRectMake(w - 42, 4, 34, 32) bg:UIColor.clearColor act:@selector(closeSub)];
+        [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal]; cls.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+        for (UIView *v in @[self.subTitle, self.subActBtn, cls]) [hdr addSubview:v];
+        self.subInfo = [self lbl:@"" f:CGRectMake(12, 42, w - 24, 18) c:UIColor.lightGrayColor sz:12 b:NO];
+        self.subTV = [self mkTV:CGRectMake(8, 64, w - 16, h - 72)];
+        for (UIView *v in @[hdr, self.subInfo, self.subTV]) [self.subView addSubview:v];
+        [self.panelView addSubview:self.subView];
+    }
+    self.subTitle.text = title; [self.subActBtn setTitle:act forState:UIControlStateNormal]; self.subInfo.text = info;
+    [self reloadUI];
+}
+
+- (void)closeSub { [self.subView removeFromSuperview]; self.subView = nil; self.subTV = nil; _subMode = 0; }
+- (void)openBookmarks {
+    [self openSub:1 title:@"特徵書籤" act:@"重掃" info:self.bmList.count ? @"點擊修改 / 左滑刪除" : @"尚無書籤"];
+    if (self.bmList.count) [self resolveBookmarks:self.bmList force:NO done:^{ [self reloadUI]; }];
+}
+- (void)openFrozen {
+    [self openSub:2 title:@"凍結清單" act:@"全解凍" info:self.frozenMap.count ? @"點擊修改 / 左滑解凍" : @"目前無凍結項目"];
+}
+- (void)openNearby:(vm_address_t)addr type:(int)t {
+    _nearBase = addr; _nearType = t;
+    [self openSub:3 title:@"附近記憶體" act:tName(t) info:[NSString stringWithFormat:@"中心 0x%llX (%@)", (unsigned long long)addr, tName(t)]];
+}
+- (void)onSubAct {
+    if (_subMode == 1 && self.bmList.count) [self resolveBookmarks:self.bmList force:YES done:^{ [self reloadUI]; }];
+    else if (_subMode == 2) { @synchronized(self.frozenMap) { [self.frozenMap removeAllObjects]; } self.subInfo.text = self.infoLabel.text = @"已解除全部凍結"; [self reloadUI]; }
+    else if (_subMode == 3) { _nearType = (_nearType + 1) % 3; [self openNearby:_nearBase type:_nearType]; }
+}
+
+#pragma mark - 精確與暫存檔模糊掃描
+
 - (void)runScan {
-    [self.valueField resignFirstResponder]; if (!self.valueField.text.length) return;
-    int32_t target = (int32_t)self.valueField.text.integerValue; self.infoLabel.text = @"掃描中...";
-    NSMutableArray *found = [NSMutableArray array];
+    [self hideKB]; if (_busy || !self.valueField.text.length) return;
+    _busy = YES; [self clearFuzzy];
+    int t = _valType; size_t stride = vSize(t); uint64_t tgt = parseRaw(self.valueField.text, t);
+    self.infoLabel.text = @"掃描中...";
+    NSMutableArray *found = [NSMutableArray array], *vals = [NSMutableArray array];
     [self scanRW:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
-        for (vm_size_t off = 0; off + 4 <= len; off += 4)
-            if (*(int32_t *)(buf + off) == target) { [found addObject:@(base + off)]; if (found.count >= 50000) return YES; }
+        for (vm_size_t off = 0; off + stride <= len; off += 4) {
+            uint64_t c = 0; memcpy(&c, buf + off, stride);
+            if (cmpRaw(c, 0, tgt, t, 0)) { [found addObject:@(base + off)]; [vals addObject:@(c)]; if (found.count >= 50000) return YES; }
+        }
         return NO;
     } done:^{
-        self.results = found; self.infoLabel.text = [NSString stringWithFormat:@"找到 %lu 筆（顯示前 200 筆）", (unsigned long)found.count];
-        [self.tableView reloadData];
+        self.results = found; self.lastVals = vals; self->_busy = NO;
+        self.infoLabel.text = [NSString stringWithFormat:@"找到 %lu 筆 (顯示前 200 筆)", (unsigned long)found.count];
+        [self reloadUI];
     }];
 }
 
-- (void)runFilter {
-    [self.valueField resignFirstResponder]; if (!self.valueField.text.length || !self.results.count) return;
-    int32_t target = (int32_t)self.valueField.text.integerValue; NSMutableArray *next = [NSMutableArray array];
-    for (NSNumber *n in self.results) { int32_t v = 0; if (rd32(n.unsignedLongLongValue, &v) && v == target) [next addObject:n]; }
-    self.results = next; self.infoLabel.text = [NSString stringWithFormat:@"篩選後剩下 %lu 筆", (unsigned long)next.count];
-    [self.tableView reloadData];
+- (void)fuzzyStart {
+    [self hideKB]; if (_busy) return;
+    _busy = YES; int t = _valType; size_t stride = vSize(t);
+    self.infoLabel.text = @"建立模糊快照中...";
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        [self clearFuzzy];
+        typedef struct { vm_address_t base; vm_size_t size; } RawReg;
+        RawReg *raw = NULL; int rawCnt = 0, rawCap = 0;
+        mach_port_t task = mach_task_self(); vm_address_t addr = 0; vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        while (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS) {
+            if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) && size >= stride && size <= 64 * 1024 * 1024) {
+                if (rawCnt == rawCap) { rawCap = rawCap ? rawCap * 2 : 256; RawReg *nr = realloc(raw, rawCap * sizeof(RawReg)); if (!nr) break; raw = nr; }
+                raw[rawCnt++] = (RawReg){ addr, size };
+            }
+            addr += size; cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        }
+        FILE *fp = fopen(self.fzPath.UTF8String, "wb"); uint8_t *buf = malloc(FZ_CHUNK);
+        FReg *fregs = (rawCnt && fp && buf) ? calloc(rawCnt, sizeof(FReg)) : NULL;
+        int fcnt = 0; uint64_t totalVals = 0; size_t totalBytes = 0, maxBytes = 256 * 1024 * 1024;
+        for (int i = 0; i < rawCnt && fregs && totalBytes < maxBytes; i++) {
+            uint64_t foff = (uint64_t)ftello(fp); vm_size_t got = 0;
+            for (vm_size_t off = 0; off < raw[i].size && totalBytes + got < maxBytes; off += FZ_CHUNK) {
+                vm_size_t ch = MIN(FZ_CHUNK, raw[i].size - off), out = 0;
+                if (vm_read_overwrite(task, raw[i].base + off, ch, (vm_address_t)buf, &out) != KERN_SUCCESS || out < stride) break;
+                out = (out / stride) * stride;
+                if (fwrite(buf, 1, out, fp) != out) break;
+                got += out;
+            }
+            if (got >= stride) {
+                uint32_t c = (uint32_t)(got / stride), mlen = (c + 7) >> 3; uint8_t *mask = malloc(mlen);
+                if (mask) { memset(mask, 0xFF, mlen); fregs[fcnt++] = (FReg){ raw[i].base, c, foff, mask }; totalBytes += got; totalVals += c; }
+            }
+        }
+        if (fp) fclose(fp); free(buf); free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_fregs = fregs; self->_fregCnt = fcnt; self->_fzType = t; self->_busy = NO;
+            self.results = [NSMutableArray array]; self.lastVals = [NSMutableArray array];
+            self.infoLabel.text = [NSString stringWithFormat:@"快照完成: %llu 萬筆，變動後請篩選", totalVals / 10000];
+            [self reloadUI];
+        });
+    });
+}
+
+- (void)filterMode:(int)mode target:(uint64_t)tgt {
+    if (_busy) return;
+    if (!_fregCnt && !self.results.count) { self.infoLabel.text = @"請先執行模糊或初始掃描"; return; }
+    _busy = YES; self.infoLabel.text = @"篩選中...";
+
+    if (_fregCnt > 0) {
+        int t = _fzType; size_t stride = vSize(t);
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{
+            FILE *fp = fopen(self.fzPath.UTF8String, "r+b");
+            uint8_t *oldB = malloc(FZ_CHUNK), *curB = malloc(FZ_CHUNK);
+            mach_port_t task = mach_task_self(); uint64_t total = 0;
+            for (int i = 0; i < self->_fregCnt && fp && oldB && curB; i++) {
+                FReg *r = &self->_fregs[i]; if (!r->mask) continue;
+                vm_size_t totalB = (vm_size_t)r->cnt * stride; uint32_t kept = 0;
+                for (vm_size_t off = 0; off < totalB; off += FZ_CHUNK) {
+                    vm_size_t ch = MIN(FZ_CHUNK, totalB - off), out = 0;
+                    uint32_t j0 = (uint32_t)(off / stride), cn = (uint32_t)(ch / stride);
+                    if (vm_read_overwrite(task, r->base + off, ch, (vm_address_t)curB, &out) != KERN_SUCCESS || out < stride) {
+                        for (uint32_t k = 0; k < cn; k++) r->mask[(j0 + k) >> 3] &= ~(1u << ((j0 + k) & 7));
+                        continue;
+                    }
+                    uint32_t vn = (uint32_t)(out / stride), ck = 0;
+                    for (uint32_t k = vn; k < cn; k++) r->mask[(j0 + k) >> 3] &= ~(1u << ((j0 + k) & 7));
+                    fseeko(fp, (off_t)(r->foff + off), SEEK_SET);
+                    if (fread(oldB, 1, (size_t)vn * stride, fp) != (size_t)vn * stride) continue;
+                    for (uint32_t k = 0; k < vn; k++) {
+                        uint32_t j = j0 + k; if (!(r->mask[j >> 3] & (1u << (j & 7)))) continue;
+                        uint64_t o = 0, c = 0; memcpy(&o, oldB + k * stride, stride); memcpy(&c, curB + k * stride, stride);
+                        if (cmpRaw(c, o, tgt, t, mode)) { kept++; ck++; } else r->mask[j >> 3] &= ~(1u << (j & 7));
+                    }
+                    if (ck) { fseeko(fp, (off_t)(r->foff + off), SEEK_SET); fwrite(curB, 1, (size_t)vn * stride, fp); }
+                }
+                if (!kept) { free(r->mask); r->mask = NULL; } else total += kept;
+            }
+            if (fp) fclose(fp); free(oldB); free(curB);
+            NSMutableArray *found = nil, *vals = nil;
+            if (total <= 50000) {
+                found = [NSMutableArray arrayWithCapacity:(NSUInteger)total]; vals = [NSMutableArray arrayWithCapacity:(NSUInteger)total];
+                for (int i = 0; i < self->_fregCnt; i++) {
+                    FReg *r = &self->_fregs[i]; if (!r->mask) continue;
+                    for (uint32_t j = 0; j < r->cnt; j++) if (r->mask[j >> 3] & (1u << (j & 7))) {
+                        vm_address_t a = r->base + (vm_address_t)j * stride; uint64_t v = 0; rdRaw(a, t, &v);
+                        [found addObject:@(a)]; [vals addObject:@(v)];
+                    }
+                }
+                [self clearFuzzy];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_busy = NO;
+                if (found) { self.results = found; self.lastVals = vals; self.infoLabel.text = [NSString stringWithFormat:@"剩餘 %lu 筆", (unsigned long)found.count]; }
+                else self.infoLabel.text = [NSString stringWithFormat:@"模糊剩餘 %llu 筆，請繼續篩選", total];
+                [self reloadUI];
+            });
+        });
+        return;
+    }
+
+    int t = _valType; NSArray<NSNumber *> *curR = [self.results copy], *curV = [self.lastVals copy];
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSMutableArray *next = [NSMutableArray array], *nv = [NSMutableArray array];
+        for (NSUInteger i = 0; i < curR.count; i++) {
+            uint64_t c = 0, o = (i < curV.count) ? curV[i].unsignedLongLongValue : 0;
+            if (rdRaw(curR[i].unsignedLongLongValue, t, &c) && cmpRaw(c, o, tgt, t, mode)) { [next addObject:curR[i]]; [nv addObject:@(c)]; }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.results = next; self.lastVals = nv; self->_busy = NO;
+            self.infoLabel.text = [NSString stringWithFormat:@"剩餘 %lu 筆", (unsigned long)next.count]; [self reloadUI];
+        });
+    });
+}
+
+- (void)runFilter { [self hideKB]; if (self.valueField.text.length) [self filterMode:0 target:parseRaw(self.valueField.text, _fregCnt ? _fzType : _valType)]; }
+- (void)onFuzzyBtn:(UIButton *)b { [self hideKB]; [self filterMode:(int)b.tag target:0]; }
+
+#pragma mark - 寫入、凍結與書籤
+
+- (void)editAddresses:(NSArray<NSNumber *> *)addrs type:(int)t title:(NSString *)title {
+    if (!addrs.count) return;
+    uint64_t cur = 0; rdRaw(addrs[0].unsignedLongLongValue, t, &cur); BOOL fz = [self isFrozen:addrs];
+    [self showAlert:title msg:[NSString stringWithFormat:@"目前: %@ (%@ / %lu 個位址)", fmtRaw(cur, t), tName(t), (unsigned long)addrs.count] setup:^(UIAlertController *a) {
+        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入新數值 (留空沿用現值)"; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; }];
+        void (^exec)(BOOL) = ^(BOOL f) {
+            NSString *txt = a.textFields.firstObject.text; uint64_t v = txt.length ? parseRaw(txt, t) : cur;
+            @synchronized(self.frozenMap) { for (NSNumber *n in addrs) { wrRaw(n.unsignedLongLongValue, t, v); if (f) self.frozenMap[n] = @{@"t": @(t), @"v": @(v)}; } }
+            self.infoLabel.text = self.subInfo.text = [NSString stringWithFormat:@"已%@ %@ = %@", f ? @"凍結" : @"寫入", title, fmtRaw(v, t)]; [self reloadUI];
+        };
+        [a addAction:[UIAlertAction actionWithTitle:@"寫入" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { exec(NO); }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"凍結" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { exec(YES); }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"附近記憶體" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { [self openNearby:addrs[0].unsignedLongLongValue type:t]; }]];
+        if (self->_subMode != 1 && addrs.count <= 10) [a addAction:[UIAlertAction actionWithTitle:@"存成書籤" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { [self saveBookmarkFor:addrs type:t]; }]];
+        if (fz) [a addAction:[UIAlertAction actionWithTitle:@"解除凍結" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
+            @synchronized(self.frozenMap) { [self.frozenMap removeObjectsForKeys:addrs]; }
+            self.infoLabel.text = self.subInfo.text = [NSString stringWithFormat:@"已解凍 %@", title]; [self reloadUI];
+        }]];
+    }];
 }
 
 - (void)applyAll {
     if (!self.results.count || self.results.count > 50) { self.infoLabel.text = @"請先篩選到 1~50 筆再操作"; return; }
-    [self showAlert:@"同步套用 / 凍結" msg:[NSString stringWithFormat:@"目標為目前這 %lu 個位址", (unsigned long)self.results.count] setup:^(UIAlertController *a) {
-        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入新數值 (例如 99999)"; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; }];
-        void (^exec)(BOOL) = ^(BOOL f) {
-            int32_t val = (int32_t)a.textFields.firstObject.text.integerValue;
-            @synchronized(self.frozenMap) { for (NSNumber *n in self.results) { wr32(n.unsignedLongLongValue, val); if (f) self.frozenMap[n] = @(val); } }
-            self.infoLabel.text = [NSString stringWithFormat:@"已同步%@ %lu 個位址為 %d %@", f ? @"凍結" : @"更新", (unsigned long)self.results.count, val, f ? @"❄️" : @"✅"];
-            [self.tableView reloadData];
-        };
-        [a addAction:[UIAlertAction actionWithTitle:@"⚡ 瞬間全部寫入" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { exec(NO); }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"❄️ 瞬間全部凍結" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { exec(YES); }]];
-    }];
+    [self editAddresses:self.results type:_valType title:@"全部套用"];
 }
-
-- (void)showFrozenList {
-    NSDictionary *snap; @synchronized(self.frozenMap) { snap = [self.frozenMap copy]; }
-    [self showAlert:@"❄️ 凍結清單" msg:snap.count ? @"點擊項目即可單獨解除凍結" : @"目前沒有任何凍結中的位址" setup:^(UIAlertController *a) {
-        [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSNumber *v, BOOL *stop) {
-            [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"0x%llX = %d（點擊解凍）", k.unsignedLongLongValue, v.intValue] style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-                @synchronized(self.frozenMap) { [self.frozenMap removeObjectForKey:k]; }
-                self.infoLabel.text = [NSString stringWithFormat:@"已解凍 0x%llX 🔓", k.unsignedLongLongValue]; [self.tableView reloadData];
-            }]];
-        }];
-        if (snap.count) [a addAction:[UIAlertAction actionWithTitle:@"🔓 全部解除凍結" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-            @synchronized(self.frozenMap) { [self.frozenMap removeAllObjects]; }
-            self.infoLabel.text = @"已解除所有凍結 🔓"; [self.tableView reloadData];
-        }]];
-    }];
-}
-
-#pragma mark - 獨立群組特徵書籤 (支援指定刪除)
 
 - (void)saveBookmark {
-    if (!self.results.count || self.results.count > 10) { self.infoLabel.text = @"請先篩選到 1~10 筆再存書籤！"; return; }
-    [self showAlert:@"存成整組特徵書籤" msg:[NSString stringWithFormat:@"將打包目前這 %lu 個位址", (unsigned long)self.results.count] setup:^(UIAlertController *a) {
-        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入書籤名稱 (例如 金幣雙位址)"; }];
+    if (!self.results.count || self.results.count > 10) { self.infoLabel.text = @"請先篩選到 1~10 筆再存書籤"; return; }
+    [self saveBookmarkFor:self.results type:_valType];
+}
+
+- (void)saveBookmarkFor:(NSArray<NSNumber *> *)addrs type:(int)t {
+    [self showAlert:@"存成書籤" msg:[NSString stringWithFormat:@"打包 %lu 個位址 (%@)", (unsigned long)addrs.count, tName(t)] setup:^(UIAlertController *a) {
+        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入名稱 (例如 寶石、金幣)"; }];
         [a addAction:[UIAlertAction actionWithTitle:@"儲存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            NSString *name = a.textFields.firstObject.text ?: @""; NSMutableArray *pats = [NSMutableArray array];
-            int32_t offs[] = {-16, -12, -8, -4, 4, 8, 12, 16};
-            for (NSNumber *n in self.results) {
+            NSString *raw = a.textFields.firstObject.text, *name = raw.length ? raw : @"未命名";
+            NSMutableArray *pats = [NSMutableArray array];
+            for (NSNumber *n in addrs) {
                 NSMutableArray *p = [NSMutableArray array];
-                for (int i = 0; i < 8 && p.count < 4; i++) { int32_t v = 0; if (rd32(n.unsignedLongLongValue + offs[i], &v) && v) [p addObject:@{@"o": @(offs[i]), @"v": @(v)}]; }
+                for (int32_t off = -64; off <= 64 && p.count < 6; off += 4) {
+                    if (!off || (t == 1 && off == 4)) continue;
+                    uint64_t r = 0; if (rdRaw(n.unsignedLongLongValue + off, 0, &r)) {
+                        int32_t v = (int32_t)r; if (v > 1 && v < 10000000) [p addObject:@{@"o": @(off), @"v": @(v)}];
+                    }
+                }
                 if (p.count) [pats addObject:p];
             }
-            if (!pats.count) { self.infoLabel.text = @"周圍皆為 0，無法建立有效特徵"; return; }
-            NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-            NSMutableArray *list = [[ud arrayForKey:self.bmKey] mutableCopy] ?: [NSMutableArray array];
-            [list addObject:@{@"name": name.length ? name : @"未命名群組", @"pats": pats}];
-            [ud setObject:list forKey:self.bmKey]; [ud synchronize];
-            self.infoLabel.text = [NSString stringWithFormat:@"已儲存「%@」(%lu 位址)", name, (unsigned long)pats.count];
+            if (!pats.count) { self.infoLabel.text = self.subInfo.text = @"周圍無穩定特徵，請換場景再存"; return; }
+            NSMutableArray *list = [self.bmList mutableCopy]; [list addObject:@{@"name": name, @"t": @(t), @"pats": pats}];
+            [NSUserDefaults.standardUserDefaults setObject:list forKey:self.bmKey];
+            self.bmAddrs[name] = [addrs copy];
+            self.infoLabel.text = self.subInfo.text = [NSString stringWithFormat:@"已儲存 %@ (%lu 位址)", name, (unsigned long)pats.count];
         }]];
     }];
 }
 
-- (void)loadBookmark:(NSDictionary *)bm {
-    NSArray<NSArray *> *pats = bm[@"pats"]; if (!pats.count) return;
-    struct { int pc[10]; int32_t po[10][8], pv[10][8]; } d = {0};
-    int gc = (int)MIN(pats.count, 10);
-    for (int g = 0; g < gc; g++) {
-        d.pc[g] = (int)MIN(pats[g].count, 8);
-        for (int i = 0; i < d.pc[g]; i++) {
-            d.po[g][i] = [pats[g][i][@"o"] intValue];
-            d.pv[g][i] = [pats[g][i][@"v"] intValue];
+- (void)resolveBookmarks:(NSArray *)list force:(BOOL)force done:(void(^)(void))done {
+    NSMutableArray *todo = [NSMutableArray array];
+    for (NSDictionary *bm in list) if (force || !self.bmAddrs[bm[@"name"]].count) [todo addObject:bm];
+    if (!todo.count) { if (done) done(); return; }
+    struct { int bc, gc[16], pc[16][10]; int32_t po[16][10][6], pv[16][10][6]; } d = {0};
+    d.bc = (int)MIN(todo.count, 16);
+    NSMutableArray<NSMutableArray<NSNumber *> *> *foundList = [NSMutableArray array];
+    for (int b = 0; b < d.bc; b++) {
+        [foundList addObject:[NSMutableArray array]];
+        NSArray<NSArray *> *pats = todo[b][@"pats"]; d.gc[b] = (int)MIN(pats.count, 10);
+        for (int g = 0; g < d.gc[b]; g++) {
+            d.pc[b][g] = (int)MIN(pats[g].count, 6);
+            for (int i = 0; i < d.pc[b][g]; i++) { d.po[b][g][i] = [pats[g][i][@"o"] intValue]; d.pv[b][g][i] = [pats[g][i][@"v"] intValue]; }
         }
     }
-    self.infoLabel.text = [NSString stringWithFormat:@"正在定位「%@」...", bm[@"name"]];
-    NSMutableArray *found = [NSMutableArray array];
+    self.subInfo.text = @"定位中...";
     [self scanRW:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
-        if (len <= 36) return NO;
-        for (vm_size_t off = 16; off + 20 <= len; off += 4) {
-            for (int g = 0; g < gc; g++) {
-                BOOL ok = YES;
-                for (int i = 0; i < d.pc[g]; i++)
-                    if (*(int32_t *)(buf + off + d.po[g][i]) != d.pv[g][i]) { ok = NO; break; }
-                if (ok) { [found addObject:@(base + off)]; break; }
+        if (len <= 132) return NO;
+        for (vm_size_t off = 64; off + 68 <= len; off += 4)
+            for (int b = 0; b < d.bc; b++) {
+                if (foundList[b].count >= 10) continue;
+                for (int g = 0; g < d.gc[b]; g++) {
+                    int hit = 0, need = (d.pc[b][g] >= 4) ? (d.pc[b][g] - 1) : d.pc[b][g];
+                    for (int i = 0; i < d.pc[b][g]; i++) if (*(int32_t *)(buf + off + d.po[b][g][i]) == d.pv[b][g][i]) hit++;
+                    if (hit >= need) { [foundList[b] addObject:@(base + off)]; break; }
+                }
             }
-            if (found.count >= 50) return YES;
-        }
         return NO;
     } done:^{
-        self.results = found; self.infoLabel.text = [NSString stringWithFormat:@"定位完成：找到 %lu 個位址", (unsigned long)found.count];
-        [self.tableView reloadData]; if (found.count) [self applyAll];
+        for (int b = 0; b < d.bc; b++) self.bmAddrs[todo[b][@"name"]] = foundList[b];
+        if (self->_subMode == 1) self.subInfo.text = @"點擊修改 / 左滑刪除";
+        if (done) done();
     }];
 }
 
-- (void)showBookmarks {
-    NSArray *list = [NSUserDefaults.standardUserDefaults arrayForKey:self.bmKey];
-    [self showAlert:@"特徵書籤清單" msg:list.count ? @"點擊項目即可自動定位並修改/凍結" : @"目前沒有書籤" setup:^(UIAlertController *a) {
-        for (NSDictionary *bm in list)
-            [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ (%lu位址)", bm[@"name"], (unsigned long)[bm[@"pats"] count]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { [self loadBookmark:bm]; }]];
-        if (list.count) [a addAction:[UIAlertAction actionWithTitle:@"🗑️ 刪除指定書籤" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-            NSMutableArray *mut = [list mutableCopy];
-            [self showAlert:@"刪除指定書籤" msg:@"點擊要刪除的項目" setup:^(UIAlertController *d) {
-                for (NSUInteger i = 0; i < mut.count; i++) {
-                    NSString *name = mut[i][@"name"];
-                    [d addAction:[UIAlertAction actionWithTitle:[@"刪除：" stringByAppendingString:name] style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-                        [mut removeObjectAtIndex:i]; [NSUserDefaults.standardUserDefaults setObject:mut forKey:self.bmKey];
-                        self.infoLabel.text = [NSString stringWithFormat:@"已刪除「%@」🗑️", name];
-                    }]];
-                }
-            }];
-        }]];
-    }];
+#pragma mark - 統一列表顯示與即時刷新
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    if (tv == self.tableView) return MIN(self.results.count, 200);
+    return _subMode == 1 ? self.bmList.count : _subMode == 2 ? self.frozenKeys.count : _subMode == 3 ? (_nearType == 1 ? 17 : 33) : 0;
 }
 
-#pragma mark - 列表顯示與單筆操作
+- (void)cfgCell:(UITableViewCell *)c tv:(UITableView *)tv row:(NSInteger)row {
+    if (row < 0 || row >= [self tableView:tv numberOfRowsInSection:0]) return;
+    c.backgroundColor = UIColor.clearColor; c.textLabel.textColor = UIColor.whiteColor;
+    NSArray<NSNumber *> *addrs = nil; int t = _valType;
+    if (tv == self.tableView) {
+        addrs = @[self.results[row]];
+        c.textLabel.font = [UIFont fontWithName:@"Menlo" size:12];
+        c.textLabel.text = [NSString stringWithFormat:@"0x%llX", addrs[0].unsignedLongLongValue];
+    } else if (_subMode == 1) {
+        NSDictionary *bm = self.bmList[row]; t = [bm[@"t"] intValue]; addrs = self.bmAddrs[bm[@"name"]];
+        c.textLabel.font = [UIFont boldSystemFontOfSize:14]; c.textLabel.text = bm[@"name"];
+    } else if (_subMode == 2) {
+        NSNumber *k = self.frozenKeys[row]; NSDictionary *d; @synchronized(self.frozenMap) { d = self.frozenMap[k]; }
+        t = [d[@"t"] intValue]; addrs = @[k];
+        c.textLabel.font = [UIFont fontWithName:@"Menlo" size:12];
+        c.textLabel.text = [NSString stringWithFormat:@"0x%llX (%@)", k.unsignedLongLongValue, tName(t)];
+    } else if (_subMode == 3) {
+        int step = (int)vSize(_nearType), mid = _nearType == 1 ? 8 : 16, off = ((int)row - mid) * step;
+        vm_address_t a = (vm_address_t)((int64_t)_nearBase + off); t = _nearType; addrs = @[@(a)];
+        c.textLabel.font = [UIFont fontWithName:@"Menlo" size:11.5];
+        c.textLabel.textColor = off == 0 ? UIColor.systemTealColor : UIColor.whiteColor;
+        c.textLabel.text = [NSString stringWithFormat:@"%+3d  0x%llX", off, (unsigned long long)a];
+    }
+    if (addrs.count) {
+        uint64_t v = 0; BOOL ok = rdRaw(addrs[0].unsignedLongLongValue, t, &v), f = [self isFrozen:addrs];
+        c.detailTextLabel.text = !ok ? @"無法讀取" : f ? [@"[凍] " stringByAppendingString:fmtRaw(v, t)] : fmtRaw(v, t);
+        c.detailTextLabel.textColor = !ok ? UIColor.lightGrayColor : f ? UIColor.systemTealColor : UIColor.systemYellowColor;
+    } else {
+        c.detailTextLabel.text = @"未定位"; c.detailTextLabel.textColor = UIColor.lightGrayColor;
+    }
+}
 
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return MIN(self.results.count, 200); }
+- (void)refreshVisible {
+    for (UITableView *tv in @[self.tableView ?: (id)NSNull.null, self.subTV ?: (id)NSNull.null]) {
+        if (![tv isKindOfClass:UITableView.class] || tv.isEditing || tv.isDragging || tv.isDecelerating) continue;
+        for (NSIndexPath *ip in tv.indexPathsForVisibleRows) { UITableViewCell *c = [tv cellForRowAtIndexPath:ip]; if (c) [self cfgCell:c tv:tv row:ip.row]; }
+    }
+}
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"c"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"c"];
-    c.backgroundColor = UIColor.clearColor; c.textLabel.textColor = UIColor.whiteColor; c.textLabel.font = [UIFont fontWithName:@"Menlo" size:12];
-    NSNumber *n = self.results[ip.row]; BOOL f; @synchronized(self.frozenMap) { f = (self.frozenMap[n] != nil); }
-    int32_t v = 0; rd32(n.unsignedLongLongValue, &v);
-    c.textLabel.text = [NSString stringWithFormat:@"0x%llX", n.unsignedLongLongValue];
-    c.detailTextLabel.text = f ? [NSString stringWithFormat:@"❄️ %d", v] : [NSString stringWithFormat:@"%d", v];
-    c.detailTextLabel.textColor = f ? UIColor.systemTealColor : UIColor.systemYellowColor;
-    return c;
+    [self cfgCell:c tv:tv row:ip.row]; return c;
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    NSNumber *n = self.results[ip.row]; vm_address_t addr = n.unsignedLongLongValue;
-    int32_t cur = 0; rd32(addr, &cur); BOOL f; @synchronized(self.frozenMap) { f = (self.frozenMap[n] != nil); }
-    [self showAlert:@"單筆更新 / 凍結" msg:[NSString stringWithFormat:@"位址: 0x%llX（目前: %d）", (unsigned long long)addr, cur] setup:^(UIAlertController *a) {
-        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入新數值（留空則沿用現值）"; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; }];
-        int32_t (^getV)(void) = ^{ NSString *t = a.textFields.firstObject.text; return t.length ? (int32_t)t.integerValue : cur; };
-        [a addAction:[UIAlertAction actionWithTitle:@"套用一次" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) { wr32(addr, getV()); [self.tableView reloadData]; }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"❄️ 凍結數值" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            int32_t v = getV(); wr32(addr, v); @synchronized(self.frozenMap) { self.frozenMap[n] = @(v); }
-            self.infoLabel.text = [NSString stringWithFormat:@"已凍結 0x%llX = %d ❄️", (unsigned long long)addr, v]; [self.tableView reloadData];
-        }]];
-        if (f) [a addAction:[UIAlertAction actionWithTitle:@"🔓 解除凍結" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-            @synchronized(self.frozenMap) { [self.frozenMap removeObjectForKey:n]; }
-            self.infoLabel.text = [NSString stringWithFormat:@"已解凍 0x%llX 🔓", (unsigned long long)addr]; [self.tableView reloadData];
-        }]];
-    }];
+    if (tv == self.tableView) {
+        NSNumber *n = self.results[ip.row];
+        [self editAddresses:@[n] type:_valType title:[NSString stringWithFormat:@"0x%llX", n.unsignedLongLongValue]];
+    } else if (_subMode == 1) {
+        NSDictionary *bm = self.bmList[ip.row]; NSArray *addrs = self.bmAddrs[bm[@"name"]];
+        if (addrs.count) [self editAddresses:addrs type:[bm[@"t"] intValue] title:bm[@"name"]];
+        else [self resolveBookmarks:@[bm] force:YES done:^{ [self reloadUI]; }];
+    } else if (_subMode == 2) {
+        NSNumber *k = self.frozenKeys[ip.row]; NSDictionary *d; @synchronized(self.frozenMap) { d = self.frozenMap[k]; }
+        [self editAddresses:@[k] type:[d[@"t"] intValue] title:[NSString stringWithFormat:@"0x%llX", k.unsignedLongLongValue]];
+    } else if (_subMode == 3) {
+        int step = (int)vSize(_nearType), mid = _nearType == 1 ? 8 : 16;
+        vm_address_t a = (vm_address_t)((int64_t)_nearBase + ((int)ip.row - mid) * step);
+        [self editAddresses:@[@(a)] type:_nearType title:[NSString stringWithFormat:@"0x%llX", (unsigned long long)a]];
+    }
+}
+
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return tv == self.subTV && (_subMode == 1 || _subMode == 2); }
+
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)st forRowAtIndexPath:(NSIndexPath *)ip {
+    if (tv != self.subTV || st != UITableViewCellEditingStyleDelete) return;
+    if (_subMode == 1) {
+        NSMutableArray *mut = [self.bmList mutableCopy]; NSString *name = mut[ip.row][@"name"];
+        [mut removeObjectAtIndex:ip.row]; [self.bmAddrs removeObjectForKey:name];
+        [NSUserDefaults.standardUserDefaults setObject:mut forKey:self.bmKey];
+        self.subInfo.text = [NSString stringWithFormat:@"已刪除 %@", name];
+    } else if (_subMode == 2) {
+        NSNumber *k = self.frozenKeys[ip.row]; @synchronized(self.frozenMap) { [self.frozenMap removeObjectForKey:k]; }
+        self.subInfo.text = [NSString stringWithFormat:@"已解凍 0x%llX", k.unsignedLongLongValue];
+    }
+    [self reloadUI];
 }
 
 @end
@@ -415,6 +721,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 __attribute__((constructor))
 static void initInspector() {
     orig_gtod = dlsym(RTLD_DEFAULT, "gettimeofday"); orig_clk = dlsym(RTLD_DEFAULT, "clock_gettime");
-    if (orig_gtod && orig_clk) _dyld_register_func_for_add_image(rebind_image);
+    orig_mat = dlsym(RTLD_DEFAULT, "mach_absolute_time"); orig_camt = dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
+    _dyld_register_func_for_add_image(rebind_image);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [RuntimeStateInspector.shared attachOverlay]; });
 }
