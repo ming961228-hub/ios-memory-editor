@@ -19,6 +19,8 @@ typedef struct {
     int bc, bt[16], gc[16], pc[16][10], align[16][10], bestSc[16][10];
     int32_t po[16][10][6], minO[16][10], maxO[16][10];
     uint32_t pv[16][10][6];
+    uint64_t v0[16][10];
+    uint8_t hasV0[16][10];
     vm_address_t bestAddr[16][10];
 } BMScan;
 
@@ -38,6 +40,12 @@ static inline uint64_t parseRaw(NSString *s, int t) {
     if (t == 2) { float f = s.floatValue; uint32_t u = 0; memcpy(&u, &f, 4); return u; }
     if (t == 3) { double d = s.doubleValue; uint64_t u = 0; memcpy(&u, &d, 8); return u; }
     return (uint32_t)(int32_t)s.longLongValue;
+}
+static inline double toDbl(uint64_t r, int t) {
+    if (t == 1) return (double)(int64_t)r;
+    if (t == 2) { float f = 0; uint32_t u = (uint32_t)r; memcpy(&f, &u, 4); return (double)f; }
+    if (t == 3) { double d = 0; memcpy(&d, &r, 8); return d; }
+    return (double)(int32_t)r;
 }
 static inline NSString *fmtRaw(uint64_t r, int t) {
     if (t == 1) return [NSString stringWithFormat:@"%lld", (int64_t)r];
@@ -775,7 +783,8 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
                             if (sl[b0].pri < sl[a0].pri) { Slot tmp = sl[a0]; sl[a0] = sl[b0]; sl[b0] = tmp; }
                     NSMutableArray *p = [NSMutableArray array];
                     for (int k = 0; k < sc && k < 6; k++) [p addObject:@{@"o": @(sl[k].off), @"v": @(sl[k].val)}];
-                    if (p.count) [pats addObject:@{@"a": @((uint32_t)(addr & 0xFFF)), @"p": p}];
+                    uint64_t cv = 0; rdRaw(addr, t, &cv);
+                    if (p.count) [pats addObject:@{@"a": @((uint32_t)(addr & 0xFFF)), @"v0": @(cv), @"p": p}];
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!pats.count) { self.infoLabel.text = self.subInfo.text = @"周圍無穩定特徵，請換場景再存"; return; }
@@ -816,6 +825,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
             NSArray *p = isDict ? item[@"p"] : (NSArray *)item;
             if (![p isKindOfClass:NSArray.class] || !p.count) continue;
             d->align[b][gIdx] = (isDict && item[@"a"]) ? [item[@"a"] intValue] : -1;
+            if (isDict && item[@"v0"]) { d->hasV0[b][gIdx] = 1; d->v0[b][gIdx] = [item[@"v0"] unsignedLongLongValue]; }
             int pc = (int)MIN(p.count, 6), minO = 0, maxO = 0;
             for (int i = 0; i < pc; i++) {
                 int32_t o = [p[i][@"o"] intValue];
@@ -842,13 +852,13 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
                 vm_size_t tail = (vm_size_t)MAX(maxO + 4, (int32_t)vSize(bt));
                 if (len <= sOff + tail) continue;
                 vm_size_t eOff = len - tail;
-                int32_t ao0 = d->po[b][g][0], ao1 = pc >= 2 ? d->po[b][g][1] : ao0, ao2 = pc >= 3 ? d->po[b][g][2] : ao0;
-                uint32_t av0 = d->pv[b][g][0], av1 = pc >= 2 ? d->pv[b][g][1] : av0, av2 = pc >= 3 ? d->pv[b][g][2] : av0;
-                int need = pc >= 6 ? pc - 2 : pc >= 4 ? pc - 1 : pc, al = d->align[b][g];
+                int32_t ao0 = d->po[b][g][0], ao1 = pc >= 2 ? d->po[b][g][1] : ao0;
+                uint32_t av0 = d->pv[b][g][0], av1 = pc >= 2 ? d->pv[b][g][1] : av0;
+                int need = pc >= 4 ? pc - 1 : pc, al = d->align[b][g];
+                BOOL hv0 = d->hasV0[b][g]; double vd = hv0 ? toDbl(d->v0[b][g], bt) : 0;
+                size_t vsz = vSize(bt);
                 for (vm_size_t off = sOff; off <= eOff; off += 4) {
-                    if (*(uint32_t *)(buf + off + ao0) != av0 &&
-                        (pc < 2 || *(uint32_t *)(buf + off + ao1) != av1) &&
-                        (pc < 3 || *(uint32_t *)(buf + off + ao2) != av2)) continue;
+                    if (*(uint32_t *)(buf + off + ao0) != av0 && (pc < 2 || *(uint32_t *)(buf + off + ao1) != av1)) continue;
                     int hit = 0;
                     for (int i = 0; i < pc; i++) if (*(uint32_t *)(buf + off + d->po[b][g][i]) == d->pv[b][g][i]) hit++;
                     if (hit < need) continue;
@@ -859,8 +869,15 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
                         else if (((int)(cand & 0xFF)) == (al & 0xFF)) sc += 25;
                         else if (((int)(cand & 0xF)) == (al & 0xF)) sc += 10;
                     }
-                    if (bt == 2) { float f = 0; memcpy(&f, buf + off, 4); if (isnan(f) || isinf(f) || fabsf(f) > 1e12f) sc -= 200; }
-                    else if (bt == 3) { double dv = 0; memcpy(&dv, buf + off, 8); if (isnan(dv) || isinf(dv) || fabs(dv) > 1e150) sc -= 200; }
+                    uint64_t cr = 0; memcpy(&cr, buf + off, vsz); double cd = toDbl(cr, bt);
+                    if ((bt == 2 && (isnan(cd) || isinf(cd) || fabs(cd) > 1e12)) ||
+                        (bt == 3 && (isnan(cd) || isinf(cd) || fabs(cd) > 1e150))) sc -= 200;
+                    else if (hv0) {
+                        if (fabs(cd - vd) < 0.01) sc += 30;
+                        else if (vd >= 10.0 && cd >= vd * 0.1 && cd <= vd * 10.0) sc += 15;
+                        else if (vd >= 100.0 && cd >= 10.0) sc += 5;
+                        else if (vd >= 100.0 && fabs(cd) <= 1.0) sc -= 25;
+                    }
                     if (sc > d->bestSc[b][g]) { d->bestSc[b][g] = sc; d->bestAddr[b][g] = cand; }
                 }
             }
