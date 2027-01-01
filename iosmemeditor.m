@@ -14,25 +14,35 @@
 #pragma mark - 數值核心與時間倍率 Hook
 
 typedef struct { vm_address_t base; uint32_t cnt; uint64_t foff; uint8_t *mask; } FReg;
+typedef struct { vm_address_t addr; int score; } BMCand;
+typedef struct {
+    int bc, bt[16], gc[16], pc[16][10], align[16][10], cc[16];
+    int32_t po[16][10][8], minO[16][10], maxO[16][10];
+    uint32_t pv[16][10][8];
+    BMCand cands[16][16];
+} BMScan;
+
 static const size_t FZ_CHUNK = 1024 * 1024;
-static NSString *tName(int t) { return t == 1 ? @"Int64" : t == 2 ? @"Float" : @"Int32"; }
-static inline size_t vSize(int t) { return t == 1 ? 8 : 4; }
+static NSString *tName(int t) { return t == 1 ? @"Int64" : t == 2 ? @"Float" : t == 3 ? @"Double" : @"Int32"; }
+static inline size_t vSize(int t) { return (t == 1 || t == 3) ? 8 : 4; }
 
 static inline BOOL rdRaw(vm_address_t a, int t, uint64_t *out) {
     *out = 0; vm_size_t sz = 0;
     return vm_read_overwrite(mach_task_self(), a, vSize(t), (vm_address_t)out, &sz) == KERN_SUCCESS;
 }
-static inline void wrRaw(vm_address_t a, int t, uint64_t v) {
-    vm_write(mach_task_self(), a, (vm_offset_t)&v, (mach_msg_type_number_t)vSize(t));
+static inline BOOL wrRaw(vm_address_t a, int t, uint64_t v) {
+    return vm_write(mach_task_self(), a, (vm_offset_t)&v, (mach_msg_type_number_t)vSize(t)) == KERN_SUCCESS;
 }
 static inline uint64_t parseRaw(NSString *s, int t) {
     if (t == 1) return (uint64_t)s.longLongValue;
     if (t == 2) { float f = s.floatValue; uint32_t u = 0; memcpy(&u, &f, 4); return u; }
+    if (t == 3) { double d = s.doubleValue; uint64_t u = 0; memcpy(&u, &d, 8); return u; }
     return (uint32_t)(int32_t)s.longLongValue;
 }
 static inline NSString *fmtRaw(uint64_t r, int t) {
     if (t == 1) return [NSString stringWithFormat:@"%lld", (int64_t)r];
     if (t == 2) { float f = 0; uint32_t u = (uint32_t)r; memcpy(&f, &u, 4); return [NSString stringWithFormat:@"%.2f", f]; }
+    if (t == 3) { double d = 0; memcpy(&d, &r, 8); return [NSString stringWithFormat:@"%.2f", d]; }
     return [NSString stringWithFormat:@"%d", (int32_t)r];
 }
 static inline BOOL cmpRaw(uint64_t cur, uint64_t old, uint64_t tgt, int t, int m) {
@@ -42,6 +52,11 @@ static inline BOOL cmpRaw(uint64_t cur, uint64_t old, uint64_t tgt, int t, int m
         if (isnan(c) || isinf(c)) return NO;
         return m == 0 ? fabsf(c - g) < 0.01f : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
     }
+    if (t == 3) {
+        double c, o, g; memcpy(&c, &cur, 8); memcpy(&o, &old, 8); memcpy(&g, &tgt, 8);
+        if (isnan(c) || isinf(c)) return NO;
+        return m == 0 ? fabs(c - g) < 0.01 : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
+    }
     if (t == 1) {
         int64_t c = (int64_t)cur, o = (int64_t)old, g = (int64_t)tgt;
         return m == 0 ? c == g : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
@@ -50,11 +65,52 @@ static inline BOOL cmpRaw(uint64_t cur, uint64_t old, uint64_t tgt, int t, int m
     return m == 0 ? c == g : m == 1 ? c > o : m == 2 ? c < o : m == 3 ? c != o : c == o;
 }
 
+static NSDictionary *findStaticAddr(vm_address_t addr) {
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uintptr_t cur = (uintptr_t)h + sizeof(*h);
+        for (uint32_t j = 0; j < h->ncmds; j++, cur += ((struct load_command *)cur)->cmdsize) {
+            struct segment_command_64 *seg = (void *)cur;
+            if (seg->cmd != LC_SEGMENT_64) continue;
+            uintptr_t start = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+            if (addr >= start && addr < start + seg->vmsize) {
+                const char *fn = _dyld_get_image_name(i); if (!fn) return nil;
+                NSString *img = [NSString stringWithUTF8String:fn].lastPathComponent;
+                return @{@"img": img, @"u": @((uint64_t)((int64_t)addr - slide))};
+            }
+        }
+    }
+    return nil;
+}
+
+static vm_address_t resolveStaticAddr(NSDictionary *st) {
+    NSString *img = st[@"img"]; if (!img.length) return 0;
+    uint64_t unslid = [st[@"u"] unsignedLongLongValue];
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *fn = _dyld_get_image_name(i);
+        if (fn && [[NSString stringWithUTF8String:fn].lastPathComponent isEqualToString:img])
+            return (vm_address_t)((int64_t)unslid + _dyld_get_image_vmaddr_slide(i));
+    }
+    return 0;
+}
+
+static inline BOOL isLikelyPtr64(vm_address_t a) {
+    uint64_t u64 = 0;
+    if (!rdRaw(a & ~7ULL, 1, &u64)) return NO;
+    uint32_t hi = (uint32_t)(u64 >> 32), lo = (uint32_t)u64;
+    if (hi >= 1 && hi <= 0x7F && lo >= 0x10000 && (lo & 3) == 0) return YES;
+    return ((u64 >> 48) == 0x8000);
+}
+
 static double g_scale = 1.0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int (*orig_gtod)(struct timeval *, void *), (*orig_clk)(clockid_t, struct timespec *);
-static uint64_t (*orig_mat)(void);
-static double (*orig_camt)(void);
+static uint64_t (*orig_mat)(void), (*orig_mct)(void), (*orig_clkn)(clockid_t);
+static double (*orig_camt)(void), (*orig_cfat)(void);
 
 static double scaleTime(double now, bool *init, double *last, double *virt) {
     pthread_mutex_lock(&g_lock);
@@ -62,28 +118,39 @@ static double scaleTime(double now, bool *init, double *last, double *virt) {
     else { double d = now - *last; *last = now; if (d > 0) *virt += d * g_scale; }
     double r = *virt; pthread_mutex_unlock(&g_lock); return r;
 }
+static uint64_t scaleTicks(uint64_t now, bool *init, uint64_t *last, uint64_t *virt, double *frac) {
+    pthread_mutex_lock(&g_lock);
+    if (!*init) { *last = *virt = now; *init = true; }
+    else if (now > *last) { *frac += (double)(now - *last) * g_scale; uint64_t inc = (uint64_t)*frac; *virt += inc; *frac -= (double)inc; *last = now; }
+    uint64_t r = *virt; pthread_mutex_unlock(&g_lock); return r;
+}
+static inline int clkSlot(clockid_t id) {
+    return id == CLOCK_MONOTONIC ? 0 : id == CLOCK_UPTIME_RAW ? 1 : id == CLOCK_MONOTONIC_RAW ? 2 : -1;
+}
 static int hook_gtod(struct timeval *tv, void *tz) {
     static bool i; static double l, v; int r = orig_gtod(tv, tz);
     if (!r && tv) { double t = scaleTime(tv->tv_sec + tv->tv_usec / 1e6, &i, &l, &v); tv->tv_sec = (time_t)t; tv->tv_usec = (suseconds_t)((t - tv->tv_sec) * 1e6); }
     return r;
 }
 static int hook_clk(clockid_t id, struct timespec *tp) {
-    static bool i; static double l, v; int r = orig_clk(id, tp);
-    if (!r && tp && id == CLOCK_MONOTONIC) { double t = scaleTime(tp->tv_sec + tp->tv_nsec / 1e9, &i, &l, &v); tp->tv_sec = (time_t)t; tp->tv_nsec = (long)((t - tp->tv_sec) * 1e9); }
+    static bool i[3]; static double l[3], v[3]; int r = orig_clk(id, tp), k = clkSlot(id);
+    if (!r && tp && k >= 0) { double t = scaleTime(tp->tv_sec + tp->tv_nsec / 1e9, &i[k], &l[k], &v[k]); tp->tv_sec = (time_t)t; tp->tv_nsec = (long)((t - tp->tv_sec) * 1e9); }
     return r;
 }
-static uint64_t hook_mat(void) {
-    static bool i; static uint64_t l, v; static double f; uint64_t now = orig_mat();
-    pthread_mutex_lock(&g_lock);
-    if (!i) { l = v = now; i = true; }
-    else if (now > l) { f += (double)(now - l) * g_scale; uint64_t inc = (uint64_t)f; v += inc; f -= (double)inc; l = now; }
-    uint64_t r = v; pthread_mutex_unlock(&g_lock); return r;
+static uint64_t hook_clkn(clockid_t id) {
+    static bool i[3]; static uint64_t l[3], v[3]; static double f[3]; uint64_t now = orig_clkn(id); int k = clkSlot(id);
+    return k >= 0 ? scaleTicks(now, &i[k], &l[k], &v[k], &f[k]) : now;
 }
+static uint64_t hook_mat(void) { static bool i; static uint64_t l, v; static double f; return scaleTicks(orig_mat(), &i, &l, &v, &f); }
+static uint64_t hook_mct(void) { static bool i; static uint64_t l, v; static double f; return scaleTicks(orig_mct(), &i, &l, &v, &f); }
 static double hook_camt(void) { static bool i; static double l, v; return scaleTime(orig_camt(), &i, &l, &v); }
+static double hook_cfat(void) { static bool i; static double l, v; return scaleTime(orig_cfat(), &i, &l, &v); }
 
 static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
+    static const char *selfPath = NULL;
+    if (!selfPath) { Dl_info si; if (dladdr((void *)rebind_image, &si)) selfPath = si.dli_fname; }
     Dl_info di;
-    if (dladdr(hdr, &di) && di.dli_fname && (!strncmp(di.dli_fname, "/System/", 8) || !strncmp(di.dli_fname, "/usr/lib/", 9))) return;
+    if (dladdr(hdr, &di) && di.dli_fname && ((selfPath && !strcmp(di.dli_fname, selfPath)) || !strncmp(di.dli_fname, "/System/", 8) || !strncmp(di.dli_fname, "/usr/lib/", 9))) return;
     const struct mach_header_64 *h = (const struct mach_header_64 *)hdr;
     struct segment_command_64 *le = NULL; struct symtab_command *st = NULL; struct dysymtab_command *dst = NULL;
     uintptr_t cur = (uintptr_t)h + sizeof(*h);
@@ -102,7 +169,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     cur = (uintptr_t)h + sizeof(*h);
     for (uint32_t i = 0; i < h->ncmds; i++, cur += ((struct load_command *)cur)->cmdsize) {
         struct segment_command_64 *seg = (void *)cur;
-        if (seg->cmd != LC_SEGMENT_64 || (strcmp(seg->segname, SEG_DATA) && strcmp(seg->segname, "__DATA_CONST"))) continue;
+        if (seg->cmd != LC_SEGMENT_64 || (strcmp(seg->segname, SEG_DATA) && strcmp(seg->segname, "__DATA_CONST") && strcmp(seg->segname, "__AUTH_CONST"))) continue;
         struct section_64 *sects = (void *)(cur + sizeof(*seg));
         for (uint32_t j = 0; j < seg->nsects; j++) {
             uint32_t t = sects[j].flags & SECTION_TYPE;
@@ -117,8 +184,11 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
                     const char *s = n + 1;
                     if (orig_gtod && !strcmp(s, "gettimeofday")) rep = (void *)hook_gtod;
                     else if (orig_clk && !strcmp(s, "clock_gettime")) rep = (void *)hook_clk;
+                    else if (orig_clkn && !strcmp(s, "clock_gettime_nsec_np")) rep = (void *)hook_clkn;
                     else if (orig_mat && !strcmp(s, "mach_absolute_time")) rep = (void *)hook_mat;
+                    else if (orig_mct && !strcmp(s, "mach_continuous_time")) rep = (void *)hook_mct;
                     else if (orig_camt && !strcmp(s, "CACurrentMediaTime")) rep = (void *)hook_camt;
+                    else if (orig_cfat && !strcmp(s, "CFAbsoluteTimeGetCurrent")) rep = (void *)hook_cfat;
                 }
                 if (rep && vm_protect(mach_task_self(), (vm_address_t)&ptrs[k], sizeof(void *), false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) ptrs[k] = rep;
             }
@@ -152,13 +222,27 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     dispatch_once(&t, ^{
         s = [self new]; s.results = [NSMutableArray array]; s.lastVals = [NSMutableArray array];
         s.frozenMap = [NSMutableDictionary dictionary]; s.frozenKeys = @[]; s.bmAddrs = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSNumber *, NSNumber *> *fails = [NSMutableDictionary dictionary];
         s.freezeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
         dispatch_source_set_timer(s.freezeTimer, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(s.freezeTimer, ^{
             static int tick = 0;
             if (++tick >= 10) { tick = 0; dispatch_async(dispatch_get_main_queue(), ^{ if (s.panelView && !s->_busy) [s refreshVisible]; }); }
             NSDictionary *snap; @synchronized(s.frozenMap) { if (!s.frozenMap.count) return; snap = [s.frozenMap copy]; }
-            [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSDictionary *d, BOOL *stop) { wrRaw(k.unsignedLongLongValue, [d[@"t"] intValue], [d[@"v"] unsignedLongLongValue]); }];
+            NSMutableArray<NSNumber *> *dead = nil;
+            [snap enumerateKeysAndObjectsUsingBlock:^(NSNumber *k, NSDictionary *d, BOOL *stop) {
+                if (wrRaw(k.unsignedLongLongValue, [d[@"t"] intValue], [d[@"v"] unsignedLongLongValue])) {
+                    [fails removeObjectForKey:k];
+                } else {
+                    int fc = [fails[k] intValue] + 1;
+                    if (fc >= 5) { if (!dead) dead = [NSMutableArray array]; [dead addObject:k]; [fails removeObjectForKey:k]; }
+                    else fails[k] = @(fc);
+                }
+            }];
+            if (dead.count) {
+                @synchronized(s.frozenMap) { [s.frozenMap removeObjectsForKeys:dead]; }
+                dispatch_async(dispatch_get_main_queue(), ^{ if (s.panelView) [s reloadUI]; });
+            }
         });
         dispatch_resume(s.freezeTimer);
     });
@@ -219,26 +303,57 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     [vc presentViewController:a animated:YES completion:nil];
 }
 
-- (void)scanRW:(BOOL(^)(vm_address_t base, uint8_t *buf, vm_size_t len))blk done:(void(^)(void))done {
+- (void)scanRWWithOverlap:(vm_size_t)ovl block:(BOOL(^)(vm_address_t base, uint8_t *buf, vm_size_t len))blk done:(void(^)(void))done {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         mach_port_t task = mach_task_self(); vm_address_t addr = 0; vm_size_t size = 0;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-        while (vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS) {
+        uint8_t *buf = malloc(FZ_CHUNK);
+        vm_size_t step = (ovl < FZ_CHUNK) ? (FZ_CHUNK - ovl) : FZ_CHUNK;
+        while (buf && vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS) {
             if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) && size > 0 && size <= 64 * 1024 * 1024) {
-                uint8_t *buf = malloc(size);
-                if (buf) {
-                    vm_size_t out = 0;
-                    BOOL stop = (vm_read_overwrite(task, addr, size, (vm_address_t)buf, &out) == KERN_SUCCESS) ? blk(addr, buf, out) : NO;
-                    free(buf); if (stop) break;
+                BOOL stop = NO;
+                for (vm_size_t off = 0; off < size; off += step) {
+                    vm_size_t ch = MIN(FZ_CHUNK, size - off), out = 0;
+                    if (vm_read_overwrite(task, addr + off, ch, (vm_address_t)buf, &out) == KERN_SUCCESS && out > 0) {
+                        if (blk(addr + off, buf, out)) { stop = YES; break; }
+                    }
+                    if (off + ch >= size) break;
                 }
+                if (stop) break;
             }
             addr += size; cnt = VM_REGION_BASIC_INFO_COUNT_64;
         }
+        free(buf);
         dispatch_async(dispatch_get_main_queue(), done);
     });
 }
 
 #pragma mark - 懸浮球與變速滑塊
+
+- (void)fadeOverlay {
+    if (self.toggleBtn) [UIView animateWithDuration:0.3 animations:^{ self.toggleBtn.alpha = 0.4; }];
+}
+- (void)bumpOverlayAlpha {
+    if (!self.toggleBtn) return;
+    self.toggleBtn.alpha = 1.0;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeOverlay) object:nil];
+    [self performSelector:@selector(fadeOverlay) withObject:nil afterDelay:3.0];
+}
+- (void)clampOverlay {
+    UIWindow *win = self.activeWin; if (!win) return;
+    CGSize bs = win.bounds.size;
+    if (self.toggleBtn) {
+        CGPoint c = self.toggleBtn.center;
+        self.toggleBtn.center = CGPointMake(MAX(30, MIN(c.x, bs.width - 30)), MAX(45, MIN(c.y, bs.height - 30)));
+    }
+    if (self.panelView) {
+        CGPoint c = self.panelView.center; CGFloat hw = self.panelView.bounds.size.width / 2, hh = self.panelView.bounds.size.height / 2;
+        self.panelView.center = CGPointMake(MAX(hw, MIN(c.x, bs.width - hw)), MAX(hh, MIN(c.y, bs.height - hh)));
+    }
+}
+- (void)onRotate {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self clampOverlay]; });
+}
 
 - (void)attachOverlay {
     UIWindow *win = self.activeWin; if (!win || self.toggleBtn) return;
@@ -259,15 +374,20 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
     lp.minimumPressDuration = 0.4; [self.toggleBtn addGestureRecognizer:lp];
     [win addSubview:self.toggleBtn];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onRotate) name:UIDeviceOrientationDidChangeNotification object:nil];
+    [self bumpOverlayAlpha];
 }
 
 - (void)dragView:(UIView *)v pan:(UIPanGestureRecognizer *)p {
     CGPoint pt = [p translationInView:self.activeWin];
     v.center = CGPointMake(v.center.x + pt.x, v.center.y + pt.y); [p setTranslation:CGPointZero inView:self.activeWin];
 }
-- (void)onDragBtn:(UIPanGestureRecognizer *)p { [self dragView:self.toggleBtn pan:p]; }
+- (void)onDragBtn:(UIPanGestureRecognizer *)p {
+    [self bumpOverlayAlpha]; [self dragView:self.toggleBtn pan:p];
+    if (p.state == UIGestureRecognizerStateEnded || p.state == UIGestureRecognizerStateCancelled) [self clampOverlay];
+}
 - (void)onDragPanel:(UIPanGestureRecognizer *)p { [self dragView:self.panelView pan:p]; }
-- (void)onLongPress:(UILongPressGestureRecognizer *)lp { if (lp.state == UIGestureRecognizerStateBegan) [self toggleSpeedBar]; }
+- (void)onLongPress:(UILongPressGestureRecognizer *)lp { if (lp.state == UIGestureRecognizerStateBegan) { [self bumpOverlayAlpha]; [self toggleSpeedBar]; } }
 
 - (void)toggleSpeedBar {
     if (self.speedBarView) { [self.speedBarView removeFromSuperview]; self.speedBarView = nil; return; }
@@ -301,6 +421,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 #pragma mark - 主面板與統一子面板
 
 - (void)togglePanel {
+    [self bumpOverlayAlpha];
     if (self.panelView) { [self.panelView removeFromSuperview]; self.panelView = self.subView = nil; self.subTV = nil; _subMode = 0; return; }
     UIWindow *win = self.activeWin;
     CGFloat w = MIN(win.bounds.size.width - 24, 350), h = MIN(win.bounds.size.height - 40, 480);
@@ -312,7 +433,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 
     UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 40)];
     [hdr addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragPanel:)]];
-    self.typeBtn = [self btn:tName(_valType) f:CGRectMake(100, 7, 58, 26) bg:[UIColor colorWithWhite:0.26 alpha:1] act:@selector(cycleType)];
+    self.typeBtn = [self btn:tName(_valType) f:CGRectMake(100, 7, 64, 26) bg:[UIColor colorWithWhite:0.26 alpha:1] act:@selector(cycleType)];
     UIButton *cls = [self btn:@"×" f:CGRectMake(w - 42, 4, 34, 32) bg:UIColor.clearColor act:@selector(togglePanel)];
     [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal]; cls.titleLabel.font = [UIFont boldSystemFontOfSize:20];
     for (UIView *v in @[[self lbl:@"診斷工具" f:CGRectMake(14, 6, 82, 28) c:UIColor.whiteColor sz:15 b:YES], self.typeBtn, cls]) [hdr addSubview:v];
@@ -350,7 +471,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 
 - (void)cycleType {
     if (_busy) return;
-    _valType = (_valType + 1) % 3; [self clearFuzzy];
+    _valType = (_valType + 1) % 4; [self clearFuzzy];
     [self.results removeAllObjects]; [self.lastVals removeAllObjects];
     [self.typeBtn setTitle:tName(_valType) forState:UIControlStateNormal];
     self.infoLabel.text = [NSString stringWithFormat:@"已切換為 %@", tName(_valType)];
@@ -395,7 +516,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 - (void)onSubAct {
     if (_subMode == 1 && self.bmList.count) [self resolveBookmarks:self.bmList force:YES done:^{ [self reloadUI]; }];
     else if (_subMode == 2) { @synchronized(self.frozenMap) { [self.frozenMap removeAllObjects]; } self.subInfo.text = self.infoLabel.text = @"已解除全部凍結"; [self reloadUI]; }
-    else if (_subMode == 3) { _nearType = (_nearType + 1) % 3; [self openNearby:_nearBase type:_nearType]; }
+    else if (_subMode == 3) { _nearType = (_nearType + 1) % 4; [self openNearby:_nearBase type:_nearType]; }
 }
 
 #pragma mark - 精確與暫存檔模糊掃描
@@ -406,7 +527,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     int t = _valType; size_t stride = vSize(t); uint64_t tgt = parseRaw(self.valueField.text, t);
     self.infoLabel.text = @"掃描中...";
     NSMutableArray *found = [NSMutableArray array], *vals = [NSMutableArray array];
-    [self scanRW:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
+    [self scanRWWithOverlap:(stride == 8 ? 4 : 0) block:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
         for (vm_size_t off = 0; off + stride <= len; off += 4) {
             uint64_t c = 0; memcpy(&c, buf + off, stride);
             if (cmpRaw(c, 0, tgt, t, 0)) { [found addObject:@(base + off)]; [vals addObject:@(c)]; if (found.count >= 50000) return YES; }
@@ -575,22 +696,72 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
         [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"輸入名稱 (例如 寶石、金幣)"; }];
         [a addAction:[UIAlertAction actionWithTitle:@"儲存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
             NSString *raw = a.textFields.firstObject.text, *name = raw.length ? raw : @"未命名";
-            NSMutableArray *pats = [NSMutableArray array];
-            for (NSNumber *n in addrs) {
-                NSMutableArray *p = [NSMutableArray array];
-                for (int32_t off = -64; off <= 64 && p.count < 6; off += 4) {
-                    if (!off || (t == 1 && off == 4)) continue;
-                    uint64_t r = 0; if (rdRaw(n.unsignedLongLongValue + off, 0, &r)) {
-                        int32_t v = (int32_t)r; if (v > 1 && v < 10000000) [p addObject:@{@"o": @(off), @"v": @(v)}];
+            NSArray<NSNumber *> *snapAddrs = [addrs copy];
+            self.infoLabel.text = self.subInfo.text = @"採樣特徵中...";
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                NSMutableArray *pats = [NSMutableArray array];
+                NSUInteger nCnt = snapAddrs.count;
+                uint32_t s1[10][64] = {{0}}, s2[10][64] = {{0}};
+                BOOL ok1[10][64] = {{0}}, isSt[10] = {0};
+                NSDictionary *stInfo[10] = {nil};
+                BOOL needDyn = NO;
+                for (NSUInteger i = 0; i < nCnt && i < 10; i++) {
+                    vm_address_t addr = snapAddrs[i].unsignedLongLongValue;
+                    stInfo[i] = findStaticAddr(addr);
+                    if (stInfo[i]) { isSt[i] = YES; continue; }
+                    needDyn = YES;
+                    for (int k = 0; k < 64; k++) {
+                        int32_t off = -128 + k * 4;
+                        if (!off || (vSize(t) == 8 && off == 4)) continue;
+                        uint64_t r = 0;
+                        if (rdRaw(addr + off, 0, &r)) { s1[i][k] = (uint32_t)r; ok1[i][k] = YES; }
                     }
                 }
-                if (p.count) [pats addObject:p];
-            }
-            if (!pats.count) { self.infoLabel.text = self.subInfo.text = @"周圍無穩定特徵，請換場景再存"; return; }
-            NSMutableArray *list = [self.bmList mutableCopy]; [list addObject:@{@"name": name, @"t": @(t), @"pats": pats}];
-            [NSUserDefaults.standardUserDefaults setObject:list forKey:self.bmKey];
-            self.bmAddrs[name] = [addrs copy];
-            self.infoLabel.text = self.subInfo.text = [NSString stringWithFormat:@"已儲存 %@ (%lu 位址)", name, (unsigned long)pats.count];
+                if (needDyn) {
+                    usleep(180000);
+                    for (NSUInteger i = 0; i < nCnt && i < 10; i++) {
+                        if (isSt[i]) continue;
+                        vm_address_t addr = snapAddrs[i].unsignedLongLongValue;
+                        for (int k = 0; k < 64; k++) {
+                            if (!ok1[i][k]) continue;
+                            uint64_t r = 0;
+                            if (rdRaw(addr + (-128 + k * 4), 0, &r)) s2[i][k] = (uint32_t)r;
+                            else ok1[i][k] = NO;
+                        }
+                    }
+                }
+                for (NSUInteger i = 0; i < nCnt && i < 10; i++) {
+                    vm_address_t addr = snapAddrs[i].unsignedLongLongValue;
+                    if (isSt[i]) { [pats addObject:@{@"st": stInfo[i]}]; continue; }
+                    typedef struct { int32_t off; uint32_t val; int pri; } Slot;
+                    Slot sl[64]; int sc = 0;
+                    for (int k = 0; k < 64; k++) {
+                        if (!ok1[i][k] || s1[i][k] != s2[i][k]) continue;
+                        uint32_t v = s1[i][k]; int32_t off = -128 + k * 4;
+                        if (v == 0 || v == 0xFFFFFFFF || isLikelyPtr64(addr + off)) continue;
+                        BOOL common = (v <= 4 || v == 0xFFFFFFFE || v == 0x3F800000 || v == 0xBF800000);
+                        sl[sc++] = (Slot){ off, v, (common ? 1000 : 0) + abs(off) };
+                    }
+                    for (int a0 = 0; a0 < sc; a0++)
+                        for (int b0 = a0 + 1; b0 < sc; b0++)
+                            if (sl[b0].pri < sl[a0].pri) { Slot tmp = sl[a0]; sl[a0] = sl[b0]; sl[b0] = tmp; }
+                    NSMutableArray *p = [NSMutableArray array];
+                    for (int k = 0; k < sc && k < 8; k++) [p addObject:@{@"o": @(sl[k].off), @"v": @(sl[k].val)}];
+                    if (p.count) [pats addObject:@{@"a": @((uint32_t)(addr & 0xFFF)), @"p": p}];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!pats.count) { self.infoLabel.text = self.subInfo.text = @"周圍無穩定特徵，請換場景再存"; return; }
+                    NSMutableArray *list = [self.bmList mutableCopy];
+                    NSSet *used = [NSSet setWithArray:[list valueForKey:@"name"]];
+                    NSString *finalName = name;
+                    for (int idx = 2; [used containsObject:finalName]; idx++) finalName = [NSString stringWithFormat:@"%@ %d", name, idx];
+                    [list addObject:@{@"name": finalName, @"t": @(t), @"pats": pats}];
+                    [NSUserDefaults.standardUserDefaults setObject:list forKey:self.bmKey];
+                    self.bmAddrs[finalName] = snapAddrs;
+                    self.infoLabel.text = self.subInfo.text = [NSString stringWithFormat:@"已儲存 %@ (%lu 位址)", finalName, (unsigned long)pats.count];
+                    [self reloadUI];
+                });
+            });
         }]];
     }];
 }
@@ -599,32 +770,92 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     NSMutableArray *todo = [NSMutableArray array];
     for (NSDictionary *bm in list) if (force || !self.bmAddrs[bm[@"name"]].count) [todo addObject:bm];
     if (!todo.count) { if (done) done(); return; }
-    struct { int bc, gc[16], pc[16][10]; int32_t po[16][10][6], pv[16][10][6]; } d = {0};
-    d.bc = (int)MIN(todo.count, 16);
-    NSMutableArray<NSMutableArray<NSNumber *> *> *foundList = [NSMutableArray array];
-    for (int b = 0; b < d.bc; b++) {
-        [foundList addObject:[NSMutableArray array]];
-        NSArray<NSArray *> *pats = todo[b][@"pats"]; d.gc[b] = (int)MIN(pats.count, 10);
-        for (int g = 0; g < d.gc[b]; g++) {
-            d.pc[b][g] = (int)MIN(pats[g].count, 6);
-            for (int i = 0; i < d.pc[b][g]; i++) { d.po[b][g][i] = [pats[g][i][@"o"] intValue]; d.pv[b][g][i] = [pats[g][i][@"v"] intValue]; }
+    BMScan *d = calloc(1, sizeof(BMScan));
+    d->bc = (int)MIN(todo.count, 16);
+    NSMutableArray<NSMutableArray<NSNumber *> *> *stAddrs = [NSMutableArray array];
+    BOOL needScan = NO;
+    for (int b = 0; b < d->bc; b++) {
+        [stAddrs addObject:[NSMutableArray array]];
+        d->bt[b] = [todo[b][@"t"] intValue];
+        NSArray *pats = todo[b][@"pats"]; int gIdx = 0;
+        for (NSUInteger k = 0; k < pats.count && gIdx < 10; k++) {
+            id item = pats[k]; BOOL isDict = [item isKindOfClass:NSDictionary.class];
+            if (isDict && item[@"st"]) {
+                vm_address_t sa = resolveStaticAddr(item[@"st"]);
+                if (sa) [stAddrs[b] addObject:@(sa)];
+                continue;
+            }
+            NSArray *p = isDict ? item[@"p"] : (NSArray *)item;
+            if (![p isKindOfClass:NSArray.class] || !p.count) continue;
+            d->align[b][gIdx] = (isDict && item[@"a"]) ? [item[@"a"] intValue] : -1;
+            int pc = (int)MIN(p.count, 8), minO = 0, maxO = 0;
+            for (int i = 0; i < pc; i++) {
+                int32_t o = [p[i][@"o"] intValue];
+                d->po[b][gIdx][i] = o; d->pv[b][gIdx][i] = [p[i][@"v"] unsignedIntValue];
+                if (o < minO) minO = o; if (o > maxO) maxO = o;
+            }
+            d->pc[b][gIdx] = pc; d->minO[b][gIdx] = minO; d->maxO[b][gIdx] = maxO;
+            gIdx++; needScan = YES;
         }
+        d->gc[b] = gIdx;
+    }
+    if (!needScan) {
+        for (int b = 0; b < d->bc; b++) self.bmAddrs[todo[b][@"name"]] = stAddrs[b];
+        free(d); if (done) done(); return;
     }
     self.subInfo.text = @"定位中...";
-    [self scanRW:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
-        if (len <= 132) return NO;
-        for (vm_size_t off = 64; off + 68 <= len; off += 4)
-            for (int b = 0; b < d.bc; b++) {
-                if (foundList[b].count >= 10) continue;
-                for (int g = 0; g < d.gc[b]; g++) {
-                    int hit = 0, need = (d.pc[b][g] >= 4) ? (d.pc[b][g] - 1) : d.pc[b][g];
-                    for (int i = 0; i < d.pc[b][g]; i++) if (*(int32_t *)(buf + off + d.po[b][g][i]) == d.pv[b][g][i]) hit++;
-                    if (hit >= need) { [foundList[b] addObject:@(base + off)]; break; }
+    [self scanRWWithOverlap:256 block:^BOOL(vm_address_t base, uint8_t *buf, vm_size_t len) {
+        for (int b = 0; b < d->bc; b++) {
+            int bt = d->bt[b];
+            for (int g = 0; g < d->gc[b]; g++) {
+                int pc = d->pc[b][g]; if (!pc) continue;
+                int32_t minO = d->minO[b][g], maxO = d->maxO[b][g];
+                vm_size_t sOff = minO < 0 ? (vm_size_t)(-minO) : 0;
+                vm_size_t tail = (vm_size_t)MAX(maxO + 4, (int32_t)vSize(bt));
+                if (len <= sOff + tail) continue;
+                vm_size_t eOff = len - tail;
+                int32_t ao0 = d->po[b][g][0], ao1 = pc >= 2 ? d->po[b][g][1] : ao0;
+                uint32_t av0 = d->pv[b][g][0], av1 = pc >= 2 ? d->pv[b][g][1] : av0;
+                int need = pc >= 4 ? pc - 1 : pc, al = d->align[b][g];
+                for (vm_size_t off = sOff; off <= eOff; off += 4) {
+                    if (*(uint32_t *)(buf + off + ao0) != av0 && (pc < 2 || *(uint32_t *)(buf + off + ao1) != av1)) continue;
+                    int hit = 0;
+                    for (int i = 0; i < pc; i++) if (*(uint32_t *)(buf + off + d->po[b][g][i]) == d->pv[b][g][i]) hit++;
+                    if (hit < need) continue;
+                    vm_address_t cand = base + off;
+                    int sc = hit * 100 + (hit == pc ? 50 : 0);
+                    if (al >= 0) {
+                        if (((int)(cand & 0xFFF)) == al) sc += 40;
+                        else if (((int)(cand & 0xFF)) == (al & 0xFF)) sc += 25;
+                        else if (((int)(cand & 0xF)) == (al & 0xF)) sc += 10;
+                    }
+                    if (bt == 2) { float f = 0; memcpy(&f, buf + off, 4); if (isnan(f) || isinf(f) || fabsf(f) > 1e12f) sc -= 200; }
+                    else if (bt == 3) { double dv = 0; memcpy(&dv, buf + off, 8); if (isnan(dv) || isinf(dv) || fabs(dv) > 1e150) sc -= 200; }
+                    int idx = -1, minI = 0;
+                    for (int c = 0; c < d->cc[b]; c++) {
+                        if (d->cands[b][c].addr == cand) { idx = c; break; }
+                        if (d->cands[b][c].score < d->cands[b][minI].score) minI = c;
+                    }
+                    if (idx >= 0) { if (sc > d->cands[b][idx].score) d->cands[b][idx].score = sc; }
+                    else if (d->cc[b] < 16) d->cands[b][d->cc[b]++] = (BMCand){ cand, sc };
+                    else if (sc > d->cands[b][minI].score) d->cands[b][minI] = (BMCand){ cand, sc };
                 }
             }
+        }
         return NO;
     } done:^{
-        for (int b = 0; b < d.bc; b++) self.bmAddrs[todo[b][@"name"]] = foundList[b];
+        for (int b = 0; b < d->bc; b++) {
+            NSMutableArray<NSNumber *> *res = stAddrs[b];
+            int cc = d->cc[b];
+            for (int i = 0; i < cc; i++)
+                for (int j = i + 1; j < cc; j++)
+                    if (d->cands[b][j].score > d->cands[b][i].score) { BMCand tmp = d->cands[b][i]; d->cands[b][i] = d->cands[b][j]; d->cands[b][j] = tmp; }
+            int best = cc ? d->cands[b][0].score : 0;
+            for (int i = 0; i < cc && res.count < 10; i++)
+                if (d->cands[b][i].score >= best - 50) [res addObject:@(d->cands[b][i].addr)];
+            self.bmAddrs[todo[b][@"name"]] = res;
+        }
+        free(d);
         if (self->_subMode == 1) self.subInfo.text = @"點擊修改 / 左滑刪除";
         if (done) done();
     }];
@@ -634,7 +865,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     if (tv == self.tableView) return MIN(self.results.count, 200);
-    return _subMode == 1 ? self.bmList.count : _subMode == 2 ? self.frozenKeys.count : _subMode == 3 ? (_nearType == 1 ? 17 : 33) : 0;
+    return _subMode == 1 ? self.bmList.count : _subMode == 2 ? self.frozenKeys.count : _subMode == 3 ? (vSize(_nearType) == 8 ? 17 : 33) : 0;
 }
 
 - (void)cfgCell:(UITableViewCell *)c tv:(UITableView *)tv row:(NSInteger)row {
@@ -654,7 +885,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
         c.textLabel.font = [UIFont fontWithName:@"Menlo" size:12];
         c.textLabel.text = [NSString stringWithFormat:@"0x%llX (%@)", k.unsignedLongLongValue, tName(t)];
     } else if (_subMode == 3) {
-        int step = (int)vSize(_nearType), mid = _nearType == 1 ? 8 : 16, off = ((int)row - mid) * step;
+        int step = (int)vSize(_nearType), mid = step == 8 ? 8 : 16, off = ((int)row - mid) * step;
         vm_address_t a = (vm_address_t)((int64_t)_nearBase + off); t = _nearType; addrs = @[@(a)];
         c.textLabel.font = [UIFont fontWithName:@"Menlo" size:11.5];
         c.textLabel.textColor = off == 0 ? UIColor.systemTealColor : UIColor.whiteColor;
@@ -694,7 +925,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
         NSNumber *k = self.frozenKeys[ip.row]; NSDictionary *d; @synchronized(self.frozenMap) { d = self.frozenMap[k]; }
         [self editAddresses:@[k] type:[d[@"t"] intValue] title:[NSString stringWithFormat:@"0x%llX", k.unsignedLongLongValue]];
     } else if (_subMode == 3) {
-        int step = (int)vSize(_nearType), mid = _nearType == 1 ? 8 : 16;
+        int step = (int)vSize(_nearType), mid = step == 8 ? 8 : 16;
         vm_address_t a = (vm_address_t)((int64_t)_nearBase + ((int)ip.row - mid) * step);
         [self editAddresses:@[@(a)] type:_nearType title:[NSString stringWithFormat:@"0x%llX", (unsigned long long)a]];
     }
@@ -721,7 +952,9 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
 __attribute__((constructor))
 static void initInspector() {
     orig_gtod = dlsym(RTLD_DEFAULT, "gettimeofday"); orig_clk = dlsym(RTLD_DEFAULT, "clock_gettime");
-    orig_mat = dlsym(RTLD_DEFAULT, "mach_absolute_time"); orig_camt = dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
+    orig_clkn = dlsym(RTLD_DEFAULT, "clock_gettime_nsec_np"); orig_mat = dlsym(RTLD_DEFAULT, "mach_absolute_time");
+    orig_mct = dlsym(RTLD_DEFAULT, "mach_continuous_time"); orig_camt = dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
+    orig_cfat = dlsym(RTLD_DEFAULT, "CFAbsoluteTimeGetCurrent");
     _dyld_register_func_for_add_image(rebind_image);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [RuntimeStateInspector.shared attachOverlay]; });
 }
