@@ -220,7 +220,7 @@ static void rebind_image(const struct mach_header *hdr, intptr_t slide) {
     if (self.panelView) { [self.panelView removeFromSuperview]; self.panelView = nil; return; }
     UIWindow *win = self.activeWin; CGFloat w = MIN(win.bounds.size.width - 40, 350), h = 460, w3 = (w - 46) / 3;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, (win.bounds.size.height - h) / 2, w, h)];
-    self.panelView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.95]; self.panelView.layer.cornerRadius = 14; self.panelView.layer.zPosition = 9998;
+    self.panelView.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.95]; self.panelView.layer.cornerRadius = 14;
 
     UIButton *cls = [self btn:@"✕" f:CGRectMake(w - 50, 8, 40, 34) bg:UIColor.clearColor act:@selector(togglePanel)];
     [cls setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
